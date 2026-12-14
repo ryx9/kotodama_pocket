@@ -3,10 +3,10 @@ package app.kotodama.pocket;
 import android.content.Context;
 
 enum T3Route {
-  PROMPT("Ask which Kotodama chat (8s default)", "Ask chat"),
-  ACTIVE("Pinned / active Kotodama chat", "Active chat"),
-  NEW_CHAT("Always start a new T3 chat", "New chat"),
-  OFF("Off (keyboard / clipboard only)", "Off");
+  PROMPT("Ask each time (8s default)", "Ask chat"),
+  ACTIVE("Selected / active chat", "Active chat"),
+  NEW_CHAT("Always start a new chat", "New chat"),
+  OFF("Off (keyboard only)", "Off");
 
   final String label;
   final String shortLabel;

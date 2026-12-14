@@ -739,9 +739,9 @@ public final class VoiceKeyboard extends InputMethodService {
                           p.title + (T3Config.isKotodamaProject(p) ? " (Kotodama)" : "");
                       if (p.id.equals(selectedId)) checked = i + 1;
                     }
-                    int width = Math.max(dp(240), t3TargetBar.getWidth());
+                    int width = Math.max(dp(260), statusCard.getWidth());
                     showDropdown(
-                        t3TargetBar,
+                        statusCard,
                         labels,
                         checked,
                         width,
@@ -817,7 +817,7 @@ public final class VoiceKeyboard extends InputMethodService {
                     draw();
                     if (ticket != dropdownTicket
                         || !isInputViewShown()
-                        || !t3TargetBar.isAttachedToWindow()) return;
+                        || !statusCard.isAttachedToWindow()) return;
 
                     T3Route route = T3Route.load(this);
                     String activePinnedId = config.pinnedThreadId();
@@ -839,9 +839,9 @@ public final class VoiceKeyboard extends InputMethodService {
                       }
                     }
 
-                    int width = Math.max(dp(260), t3TargetBar.getWidth());
+                    int width = Math.max(dp(260), statusCard.getWidth());
                     showDropdown(
-                        t3TargetBar,
+                        statusCard,
                         labels,
                         checked,
                         width,
@@ -947,12 +947,12 @@ public final class VoiceKeyboard extends InputMethodService {
     Context themed = new android.view.ContextThemeWrapper(this, Appearance.style(this));
     ListPopupWindow popup = new ListPopupWindow(themed);
     popup.setAnchorView(anchor);
-    popup.setModal(true);
+    popup.setModal(false);
     popup.setDropDownGravity(Gravity.START);
     popup.setWidth(widthPx);
     popup.setVerticalOffset(dp(4));
-    if (items.length > 5) {
-      popup.setHeight(dp(250));
+    if (items.length > 4) {
+      popup.setHeight(Math.min(dp(224), items.length * dp(44) + dp(8)));
     }
     popup.setBackgroundDrawable(
         cardDrawable(Appearance.surface(this), Appearance.border(this), 14));

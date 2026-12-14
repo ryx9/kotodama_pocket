@@ -2,7 +2,7 @@
 
 Dictate into an Android text field, get the cleaned text at your cursor, and keep dictating. Pocket connects directly to Groq using your own API key.
 
-## [⬇ Download Kotodama Pocket for Android](https://raw.githubusercontent.com/Shad0wKillar/kotodama_pocket/main/release/Kotodama-Pocket.apk)
+## [⬇ Download Kotodama Pocket for Android](https://raw.githubusercontent.com/ryx9/kotodama_pocket/main/release/Kotodama-Pocket.apk)
 
 Android 9 or later. The link downloads the app directly.
 

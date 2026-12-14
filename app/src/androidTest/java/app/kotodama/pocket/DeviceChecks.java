@@ -69,7 +69,17 @@ public final class DeviceChecks extends Instrumentation {
 
   private void click(String name) throws Exception {
     View v = waitFor(name);
-    main(() -> v.performClick());
+    main(
+        () -> {
+          if (v.getParent() instanceof AdapterView) {
+            AdapterView<?> list = (AdapterView<?>) v.getParent();
+            int pos = list.getPositionForView(v);
+            if (pos >= 0) {
+              return list.performItemClick(v, pos, list.getItemIdAtPosition(pos));
+            }
+          }
+          return v.performClick();
+        });
   }
 
   private void shell(String command) throws Exception {
@@ -137,9 +147,73 @@ public final class DeviceChecks extends Instrumentation {
     }
   }
 
+  private void captureScreenPng(File outFile) throws Exception {
+    waitForIdleSync();
+    Thread.sleep(300);
+    android.graphics.Bitmap bmp =
+        main(
+            () -> {
+              android.util.DisplayMetrics dm =
+                  getTargetContext().getResources().getDisplayMetrics();
+              android.graphics.Bitmap b =
+                  android.graphics.Bitmap.createBitmap(
+                      dm.widthPixels, dm.heightPixels, android.graphics.Bitmap.Config.ARGB_8888);
+              android.graphics.Canvas canvas = new android.graphics.Canvas(b);
+              canvas.drawColor(Appearance.paper(getTargetContext()));
+              java.util.List<View> roots =
+                  new java.util.ArrayList<>(WindowInspector.getGlobalWindowViews());
+              roots.sort(
+                  (a, z) -> Integer.compare(windowLayer(a), windowLayer(z)));
+              int[] loc = new int[2];
+              for (View root : roots) {
+                if (!root.isShown() || root.getWidth() <= 0 || root.getHeight() <= 0) continue;
+                root.getLocationOnScreen(loc);
+                canvas.save();
+                canvas.translate(loc[0], loc[1]);
+                root.draw(canvas);
+                canvas.restore();
+              }
+              return b;
+            });
+    try (FileOutputStream out = new FileOutputStream(outFile)) {
+      bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+    } finally {
+      bmp.recycle();
+    }
+  }
+
+  private static int windowLayer(View root) {
+    ViewGroup.LayoutParams lp = root.getLayoutParams();
+    if (!(lp instanceof WindowManager.LayoutParams)) return 0;
+    int type = ((WindowManager.LayoutParams) lp).type;
+    if (type == WindowManager.LayoutParams.TYPE_INPUT_METHOD) return 1;
+    if (type >= WindowManager.LayoutParams.FIRST_SUB_WINDOW
+        && type <= WindowManager.LayoutParams.LAST_SUB_WINDOW) return 2;
+    if (type >= WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW) return 3;
+    return 0;
+  }
+
   private void captureSetupScreens() throws Exception {
     Context c = getTargetContext();
     int prevMode = Appearance.mode(c);
+    Credentials creds = new Credentials(c);
+    boolean hadT3 = creds.t3Configured();
+    String prevUrl = hadT3 ? creds.readT3Url() : "";
+    String prevToken = "";
+    if (hadT3) {
+      try {
+        prevToken = creds.readT3Token();
+      } catch (Exception e) {
+        hadT3 = false;
+      }
+    }
+    T3Config config = new T3Config(c);
+    String prevPinnedId = config.pinnedThreadId();
+    String prevPinnedTitle = config.pinnedThreadTitle();
+    T3Route prevRoute = T3Route.load(c);
+    String prevIme =
+        android.provider.Settings.Secure.getString(
+            c.getContentResolver(), android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
     File dir = c.getExternalFilesDir(null);
     if (dir == null) dir = c.getFilesDir();
     try {
@@ -157,6 +231,41 @@ public final class DeviceChecks extends Instrumentation {
       click("Settings");
       waitFor("Theme");
       captureViewPng(light, new File(dir, "setup_settings.png"));
+
+      // Verify VoiceKeyboard T3 Project/Chat bar + ListPopupWindow dropdowns
+      creds.saveT3("http://127.0.0.1:3773", "t3mcp_test");
+      config.setPinnedThread("th-preview", "VN: Fix auth flow");
+      T3Route.PROMPT.save(c);
+      click("Dictate");
+      EditText sample = (EditText) waitFor("Try dictation");
+      shell("ime enable app.kotodama.pocket/.VoiceKeyboard");
+      shell("ime set app.kotodama.pocket/.VoiceKeyboard");
+      main(
+          () -> {
+            sample.requestFocus();
+            light
+                .getSystemService(InputMethodManager.class)
+                .showSoftInput(sample, InputMethodManager.SHOW_FORCED);
+            return null;
+          });
+      View record = waitFor("🎙 Record");
+      verify(
+          main(
+              () ->
+                  ((android.graphics.drawable.ColorDrawable)
+                              ((View) record.getParent()).getBackground())
+                          .getColor()
+                      == Appearance.paper(c)),
+          "Light keyboard theme background");
+      waitFor("Ask · ★ VN: Fix auth flow");
+      captureScreenPng(new File(dir, "ime_light_t3.png"));
+
+      click("T3: Ask chat");
+      waitFor(T3Route.ACTIVE.label);
+      captureScreenPng(new File(dir, "ime_dropdown.png"));
+      click(T3Route.ACTIVE.label);
+      waitFor("T3: Active chat");
+      waitFor("★ VN: Fix auth flow");
       main(() -> { light.finish(); return null; });
 
       Appearance.select(c, 2);
@@ -165,11 +274,27 @@ public final class DeviceChecks extends Instrumentation {
               startActivitySync(
                   new Intent(c, Setup.class)
                       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-      waitFor("Try dictation");
+      EditText darkSample = (EditText) waitFor("Try dictation");
       captureViewPng(dark, new File(dir, "setup_dictate_dark.png"));
+      main(
+          () -> {
+            darkSample.requestFocus();
+            dark
+                .getSystemService(InputMethodManager.class)
+                .showSoftInput(darkSample, InputMethodManager.SHOW_FORCED);
+            return null;
+          });
+      waitFor("★ VN: Fix auth flow");
+      Thread.sleep(600);
+      captureScreenPng(new File(dir, "ime_dark_t3.png"));
       main(() -> { dark.finish(); return null; });
     } finally {
       Appearance.select(c, prevMode);
+      if (!hadT3 || prevUrl.isEmpty() || prevToken.isEmpty()) creds.clearT3();
+      else creds.saveT3(prevUrl, prevToken);
+      config.setPinnedThread(prevPinnedId, prevPinnedTitle);
+      prevRoute.save(c);
+      if (prevIme != null && !prevIme.isEmpty()) shell("ime set " + prevIme);
     }
   }
 

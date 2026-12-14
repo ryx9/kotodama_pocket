@@ -103,6 +103,7 @@ public final class DeviceChecks extends Instrumentation {
       verify(T3Config.isKotodamaProject("kotodama", "/dev/kotodama"), "Kotodama project match");
       verify(!T3Config.isKotodamaProject("other", "/dev/other"), "External project match");
       if (args != null && args.containsKey("background")) background();
+      if (args != null && args.containsKey("capture")) captureSetupScreens();
       if (args != null && args.containsKey("socket")) live(args.getString("socket"));
       report.putString("result", "PASS");
       finish(Activity.RESULT_OK, report);
@@ -110,6 +111,65 @@ public final class DeviceChecks extends Instrumentation {
       android.util.Log.e("PocketChecks", stage, e);
       report.putString("failed", stage + " (" + e.getClass().getSimpleName() + ")");
       finish(Activity.RESULT_CANCELED, report);
+    }
+  }
+
+  private void captureViewPng(Activity activity, File outFile) throws Exception {
+    waitForIdleSync();
+    Thread.sleep(250);
+    android.graphics.Bitmap bmp =
+        main(
+            () -> {
+              View decor = activity.getWindow().getDecorView();
+              int w = decor.getWidth();
+              int h = decor.getHeight();
+              android.graphics.Bitmap b =
+                  android.graphics.Bitmap.createBitmap(
+                      w, h, android.graphics.Bitmap.Config.ARGB_8888);
+              android.graphics.Canvas canvas = new android.graphics.Canvas(b);
+              decor.draw(canvas);
+              return b;
+            });
+    try (FileOutputStream out = new FileOutputStream(outFile)) {
+      bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+    } finally {
+      bmp.recycle();
+    }
+  }
+
+  private void captureSetupScreens() throws Exception {
+    Context c = getTargetContext();
+    int prevMode = Appearance.mode(c);
+    File dir = c.getExternalFilesDir(null);
+    if (dir == null) dir = c.getFilesDir();
+    try {
+      Appearance.select(c, 1);
+      Setup light =
+          (Setup)
+              startActivitySync(
+                  new Intent(c, Setup.class)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+      waitFor("Try dictation");
+      captureViewPng(light, new File(dir, "setup_dictate.png"));
+      click("Connect");
+      waitFor("Groq API key");
+      captureViewPng(light, new File(dir, "setup_connect.png"));
+      click("Settings");
+      waitFor("Theme");
+      captureViewPng(light, new File(dir, "setup_settings.png"));
+      main(() -> { light.finish(); return null; });
+
+      Appearance.select(c, 2);
+      Setup dark =
+          (Setup)
+              startActivitySync(
+                  new Intent(c, Setup.class)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+      waitFor("Try dictation");
+      captureViewPng(dark, new File(dir, "setup_dictate_dark.png"));
+      main(() -> { dark.finish(); return null; });
+    } finally {
+      Appearance.select(c, prevMode);
     }
   }
 
@@ -496,6 +556,7 @@ public final class DeviceChecks extends Instrumentation {
       verify(
           stopped.await(5, java.util.concurrent.TimeUnit.SECONDS) && healthy.get(),
           "Microphone capture failed");
+      click("Connect");
       EditText key = (EditText) waitFor("Groq API key");
       main(
           () -> {
@@ -505,6 +566,7 @@ public final class DeviceChecks extends Instrumentation {
       click("Test and save key");
       waitFor("Connected. Key saved on this device.");
       verify(token.equals(creds.read()), "Keystore round trip");
+      click("Dictate");
       EditText sample = (EditText) waitFor("Try dictation");
       main(
           () -> {

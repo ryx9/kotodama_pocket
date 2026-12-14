@@ -1,16 +1,19 @@
 <resources>
     <style name="PocketLight" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:colorAccent">#215F52</item>
+        <item name="android:colorAccent">#1B6354</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:alertDialogTheme">@style/DialogLight</item>
     </style>
     <style name="DialogLight" parent="@android:style/Theme.Material.Light.Dialog.Alert">
-        <item name="android:colorAccent">#215F52</item>
+        <item name="android:colorAccent">#1B6354</item>
     </style>
     <style name="PocketDark" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:colorAccent">#A2D9C7</item>
+        <item name="android:colorAccent">#8CE0C5</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:alertDialogTheme">@style/DialogDark</item>
     </style>
     <style name="DialogDark" parent="@android:style/Theme.Material.Dialog.Alert">
-        <item name="android:colorAccent">#A2D9C7</item>
+        <item name="android:colorAccent">#8CE0C5</item>
     </style>
 </resources>
+

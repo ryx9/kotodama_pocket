@@ -22,12 +22,14 @@ public final class DictationService extends Service {
     REVIEW
   }
 
+  static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+
   private final Handler ui = new Handler(Looper.getMainLooper());
-  private final ExecutorService worker = Executors.newSingleThreadExecutor();
   State state = State.READY;
   private Capture capture;
   private LocalSpeech.LiveSession liveSpeech;
   private Recording clip;
+  private java.io.File activeWav;
   private Output destination = Output.INSERT;
   private boolean alreadyInserted;
   private String pending;
@@ -130,6 +132,7 @@ public final class DictationService extends Service {
     if (liveSpeech != null) liveSpeech.cancel();
     if (clip != null) clip.close();
     clip = null;
+    activeWav = null;
     capture = null;
     liveSpeech = null;
     pending = null;
@@ -138,7 +141,6 @@ public final class DictationService extends Service {
   @Override
   public void onDestroy() {
     releaseSessionResources();
-    worker.shutdownNow();
     if (active == this) {
       active = null;
       origin = null;
@@ -169,6 +171,7 @@ public final class DictationService extends Service {
     sessionId = SystemClock.elapsedRealtimeNanos();
     alreadyInserted = false;
     selectionMoved = false;
+    activeWav = null;
     int ticket = ++session;
     recordingStart = SystemClock.elapsedRealtime();
 
@@ -199,20 +202,37 @@ public final class DictationService extends Service {
     update(State.RECORDING, "●  Recording");
     capture.start(
         getCacheDir(),
-        (bytes, error) ->
-            ui.post(
-                () -> {
-                  if (ticket != session) {
-                    if (bytes != null) bytes.close();
-                    return;
-                  }
-                  capture = null;
-                  if (error != null) {
-                    reset(error);
-                    return;
-                  }
-                  transcribe(bytes);
-                }));
+        (bytes, error) -> {
+          java.io.File persisted = null;
+          if (error == null && bytes != null) {
+            try {
+              AudioStore.Metadata meta = buildMetadata(Output.load(this));
+              persisted = AudioStore.fromContext(this).createPendingWav(bytes, meta);
+            } catch (Exception ignored) {
+            }
+          }
+          final java.io.File savedWav = persisted;
+          ui.post(
+              () -> {
+                if (ticket != session) {
+                  if (bytes != null) bytes.close();
+                  return;
+                }
+                capture = null;
+                if (error != null) {
+                  reset(error);
+                  return;
+                }
+                activeWav = savedWav;
+                transcribe(bytes);
+              });
+        });
+  }
+
+  private static AudioStore.Metadata buildMetadata(Output output) {
+    AudioStore.Metadata meta = new AudioStore.Metadata();
+    meta.delivery = output == Output.COPY ? "copy" : "insert";
+    return meta;
   }
 
   void transcribe(Recording audio) {
@@ -223,53 +243,22 @@ public final class DictationService extends Service {
         State.PROCESSING,
         mode == TranscriptionMode.LOCAL ? "Transcribing locally…" : "Transcribing…");
     request =
-        worker.submit(
+        WORKER.submit(
             () -> {
+              AudioStore store = AudioStore.fromContext(this);
+              java.io.File wav = activeWav;
               try {
                 if (ticket != session) return;
-                String key = "";
-                if (mode != TranscriptionMode.LOCAL) {
-                  try {
-                    Credentials creds = new Credentials(this);
-                    if (creds.configured()) key = creds.read();
-                    else if (mode == TranscriptionMode.GROQ) {
-                      throw new Groq.Failure("Open Setup and save your Groq key.");
-                    }
-                  } catch (Groq.Failure f) {
-                    throw f;
-                  } catch (Exception e) {
-                    if (mode == TranscriptionMode.GROQ) {
-                      throw new Groq.Failure("Open Setup and save your Groq key again.");
-                    }
-                  }
+                if (wav == null && audio != null) {
+                  wav = store.createPendingWav(audio, buildMetadata(Output.load(this)));
+                  activeWav = wav;
                 }
-                java.io.File stateDir = new java.io.File(getFilesDir(), "state");
-                FailureLog failureLog = new FailureLog(stateDir);
-                GroqRateLimiter limiter = new GroqRateLimiter(stateDir);
-                Dictation.Provider localProvider =
-                    new Dictation.Provider() {
-                      public String transcribe(String ignoredKey, byte[] wav) throws Exception {
-                        ui.post(
-                            () -> {
-                              if (ticket == session) {
-                                update(State.PROCESSING, "Using local speech…");
-                              }
-                            });
-                        return LocalSpeech.transcribeWav(DictationService.this, wav);
-                      }
-
-                      public String clean(String ignoredKey, String raw) {
-                        return raw;
-                      }
-                    };
+                Recording target = audio != null ? audio : Recording.fromWav(getCacheDir(), wav);
                 Dictation.Result result =
-                    audio.process(
+                    processWithContext(
+                        this,
+                        target,
                         mode,
-                        Dictation.groq(Models.load(this), limiter, failureLog),
-                        localProvider,
-                        key,
-                        () -> Groq.isReachable(1500),
-                        failureLog,
                         () -> {
                           if (ticket != session) return false;
                           ui.post(
@@ -277,21 +266,102 @@ public final class DictationService extends Service {
                                 if (ticket == session) update(State.PROCESSING, "Cleaning up…");
                               });
                           return true;
-                        });
+                        },
+                        () ->
+                            ui.post(
+                                () -> {
+                                  if (ticket == session) {
+                                    update(State.PROCESSING, "Using local speech…");
+                                  }
+                                }));
+                store.archive(wav, AudioStore.keepAudio(this));
                 ui.post(
                     () -> {
                       if (session != ticket) return;
-                      clip.close();
+                      if (clip != null) clip.close();
                       clip = null;
+                      activeWav = null;
                       finishTranscript(result);
                     });
+              } catch (InterruptedException interrupted) {
+                // Canceled; leave pending/failed audio untouched if already saved.
               } catch (Exception e) {
+                String explanation = Groq.explain(e);
+                java.io.File failed = wav != null ? store.markFailed(wav, explanation) : null;
                 ui.post(
                     () -> {
-                      if (session == ticket) update(State.RETRY, Groq.explain(e));
+                      if (session == ticket) {
+                        if (failed != null) activeWav = failed;
+                        update(State.RETRY, explanation);
+                      }
                     });
               }
             });
+  }
+
+  static Dictation.Result retrySavedWav(Context context, java.io.File wavFile) throws Exception {
+    AudioStore store = AudioStore.fromContext(context);
+    TranscriptionMode mode = TranscriptionMode.load(context);
+    try (Recording rec = Recording.fromWav(context.getCacheDir(), wavFile)) {
+      Dictation.Result result = processWithContext(context, rec, mode, () -> true, null);
+      store.archive(wavFile, AudioStore.keepAudio(context));
+      return result;
+    } catch (InterruptedException e) {
+      throw e;
+    } catch (Exception e) {
+      store.markFailed(wavFile, Groq.explain(e));
+      throw e;
+    }
+  }
+
+  private static Dictation.Result processWithContext(
+      Context context,
+      Recording audio,
+      TranscriptionMode mode,
+      Dictation.Progress progress,
+      Runnable onLocalFallback)
+      throws Exception {
+    String key = "";
+    if (mode != TranscriptionMode.LOCAL) {
+      try {
+        Credentials creds = new Credentials(context);
+        if (creds.configured()) key = creds.read();
+        else if (mode == TranscriptionMode.GROQ) {
+          throw new Groq.Failure("Open Setup and save your Groq key.");
+        }
+      } catch (Groq.Failure f) {
+        throw f;
+      } catch (Exception e) {
+        if (mode == TranscriptionMode.GROQ) {
+          throw new Groq.Failure("Open Setup and save your Groq key again.");
+        }
+      }
+    }
+    java.io.File stateDir = new java.io.File(context.getFilesDir(), "state");
+    FailureLog failureLog = new FailureLog(stateDir);
+    GroqRateLimiter limiter = new GroqRateLimiter(stateDir);
+    if (mode != TranscriptionMode.LOCAL && Groq.isReachable(1500)) {
+      limiter.pace();
+    }
+    Dictation.Provider localProvider =
+        new Dictation.Provider() {
+          public String transcribe(String ignoredKey, byte[] wav) throws Exception {
+            if (onLocalFallback != null) onLocalFallback.run();
+            return LocalSpeech.transcribeWav(context, wav);
+          }
+
+          public String clean(String ignoredKey, String raw) {
+            return raw;
+          }
+        };
+    return audio.process(
+        mode,
+        Dictation.groq(Models.load(context), limiter, failureLog),
+        localProvider,
+        key,
+        () -> Groq.isReachable(1500),
+        failureLog,
+        progress);
   }
 
   void finishTranscript(Dictation.Result result) {

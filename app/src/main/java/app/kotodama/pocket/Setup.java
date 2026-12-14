@@ -21,7 +21,7 @@ public final class Setup extends Activity {
   private Credentials credentials;
   private EditText key;
   private TextView status;
-  private Button save;
+  private Button save, retryFailed, clearArchive;
   private int generation;
   private LinearLayout page;
 
@@ -245,6 +245,22 @@ public final class Setup extends Activity {
           status.setText(removed ? R.string.key_removed : R.string.remove_failed);
         });
     button("Choose models", this::chooseModels);
+    label("Audio & reliability", 22);
+    Switch keepAudio = new Switch(this);
+    keepAudio.setText("Keep source audio after success");
+    keepAudio.setMinHeight(dp(48));
+    keepAudio.setChecked(AudioStore.keepAudio(this));
+    keepAudio.setOnCheckedChangeListener(
+        (v, checked) -> AudioStore.setKeepAudio(this, checked));
+    keepAudio.setBackground(surface(tinted(.08f), 17));
+    keepAudio.setPadding(dp(18), 0, dp(16), 0);
+    LinearLayout.LayoutParams keepParams = new LinearLayout.LayoutParams(-1, -2);
+    keepParams.bottomMargin = dp(6);
+    page.addView(keepAudio, keepParams);
+    retryFailed = button("Retry failed dictations", this::retryFailedDictations);
+    clearArchive = button("Clear archived audio", this::clearArchivedAudio);
+    button("View failure log", this::viewFailureLog);
+    refreshAudioButtons();
     label("Set up dictation", 22);
     button(
         "Allow microphone",
@@ -268,6 +284,135 @@ public final class Setup extends Activity {
     button(
         "Choose keyboard",
         () -> getSystemService(InputMethodManager.class).showInputMethodPicker());
+  }
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    refreshAudioButtons();
+  }
+
+  private void refreshAudioButtons() {
+    AudioStore store = AudioStore.fromContext(this);
+    int waiting = store.countWaitingRetry();
+    int archived = store.listArchived().size();
+    if (retryFailed != null) {
+      retryFailed.setText(
+          waiting == 0
+              ? "Retry failed dictations (none)"
+              : "Retry failed dictations (" + waiting + ")");
+    }
+    if (clearArchive != null) {
+      clearArchive.setText(
+          archived == 0
+              ? "Clear archived audio (none)"
+              : "Clear archived audio (" + archived + ")");
+    }
+  }
+
+  private void clearArchivedAudio() {
+    int removed = AudioStore.fromContext(this).clearArchive();
+    refreshAudioButtons();
+    toast(removed == 0 ? "No archived audio." : "Removed " + removed + " archived clip(s).");
+  }
+
+  private void retryFailedDictations() {
+    AudioStore store = AudioStore.fromContext(this);
+    java.util.List<java.io.File> queue = new java.util.ArrayList<>();
+    queue.addAll(store.listFailed());
+    queue.addAll(store.listPending());
+    if (queue.isEmpty()) {
+      toast("No failed dictations waiting.");
+      return;
+    }
+    retryFailed.setEnabled(false);
+    retryFailed.setText("Retrying " + queue.size() + " clip(s)…");
+    DictationService.WORKER.submit(
+        () -> {
+          int recovered = 0;
+          int failed = 0;
+          StringBuilder transcripts = new StringBuilder();
+          String lastError = null;
+          for (java.io.File wav : queue) {
+            try {
+              Dictation.Result result = DictationService.retrySavedWav(this, wav);
+              if (result != null && !result.text.isEmpty()) {
+                if (transcripts.length() > 0) transcripts.append("\n\n");
+                transcripts.append(result.text);
+              }
+              recovered++;
+            } catch (Exception e) {
+              failed++;
+              lastError = Groq.explain(e);
+            }
+          }
+          final int okCount = recovered;
+          final int errCount = failed;
+          final String errText = lastError;
+          final String combined = transcripts.toString();
+          runOnUiThread(
+              () -> {
+                if (isDestroyed()) return;
+                retryFailed.setEnabled(true);
+                refreshAudioButtons();
+                if (!combined.isEmpty()) {
+                  try {
+                    getSystemService(ClipboardManager.class)
+                        .setPrimaryClip(ClipData.newPlainText("Dictation", combined));
+                  } catch (RuntimeException ignored) {
+                  }
+                }
+                StringBuilder summary = new StringBuilder();
+                summary.append("Recovered: ").append(okCount);
+                if (errCount > 0) summary.append("\nStill failing: ").append(errCount);
+                if (errText != null) summary.append("\nLast error: ").append(errText);
+                if (!combined.isEmpty()) summary.append("\n\nCopied recovered text to clipboard.");
+                showDialog(
+                    new AlertDialog.Builder(this)
+                        .setTitle("Retry dictations")
+                        .setMessage(summary.toString())
+                        .setPositiveButton("OK", null)
+                        .create());
+              });
+        });
+  }
+
+  private void viewFailureLog() {
+    FailureLog log = new FailureLog(new java.io.File(getFilesDir(), "state"));
+    java.util.List<org.json.JSONObject> entries = log.readRecent(20);
+    String message;
+    if (entries.isEmpty()) {
+      message = "No recorded failures.";
+    } else {
+      StringBuilder sb = new StringBuilder();
+      for (int i = entries.size() - 1; i >= 0; i--) {
+        if (sb.length() > 0) sb.append("\n\n");
+        sb.append(formatFailureObject(entries.get(i)));
+      }
+      message = sb.toString();
+    }
+    showDialog(
+        new AlertDialog.Builder(this)
+            .setTitle("Failure log")
+            .setMessage(message)
+            .setNeutralButton(
+                "Clear log",
+                (d, w) -> {
+                  log.clear();
+                  toast("Failure log cleared.");
+                })
+            .setPositiveButton("Close", null)
+            .create());
+  }
+
+  private static String formatFailureObject(org.json.JSONObject obj) {
+    String ts = obj.optString("time", "?");
+    String phase = obj.optString("phase", "?");
+    String title = obj.optString("title", "");
+    String detail = obj.optString("detail", "");
+    String msg = obj.optString("message", "");
+    String body = !title.isEmpty() ? (title + (detail.isEmpty() ? "" : ": " + detail)) : msg;
+    return ts + " [" + phase + "] " + body;
   }
 
   private void chooseModels() {

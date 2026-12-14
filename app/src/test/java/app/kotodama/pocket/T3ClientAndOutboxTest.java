@@ -22,8 +22,13 @@ public class T3ClientAndOutboxTest {
     final Map<String, JSONObject> toolResponses = new HashMap<>();
     final List<JSONObject> recordedCalls = new ArrayList<>();
     boolean useSse;
+    boolean legacyOnlyOAuth;
+    boolean requireAutoScope;
     IOException failPostWith;
     int httpStatusOverride = 200;
+    String httpErrorBodyOverride = "{}";
+    private String lastChallenge = "";
+    private String lastVerifierClientId = "mcp-client-1";
 
     @Override
     public T3Client.HttpResponse post(String url, Map<String, String> headers, String body)
@@ -32,12 +37,80 @@ public class T3ClientAndOutboxTest {
       headersList.add(new LinkedHashMap<>(headers));
       bodies.add(body);
       if (failPostWith != null) throw failPostWith;
+      if (url.endsWith("/oauth/mcp/register")) {
+        if (legacyOnlyOAuth) {
+          return new T3Client.HttpResponse(404, "application/json", null, "{\"error\":\"not_found\"}");
+        }
+        return new T3Client.HttpResponse(
+            201,
+            "application/json",
+            null,
+            "{\"client_id\":\"" + lastVerifierClientId + "\",\"client_name\":\"Kotodama Pocket\"}");
+      }
+      if (url.endsWith("/oauth/mcp/decision")) {
+        try {
+          JSONObject req = new JSONObject(body);
+          JSONObject auth = req.getJSONObject("authorization");
+          JSONObject decision = req.getJSONObject("decision");
+          lastChallenge = auth.getString("code_challenge");
+          assertTrue(lastChallenge.matches("^[A-Za-z0-9_-]{43}$"));
+          String state = auth.getString("state");
+          String access = decision.getString("access");
+          if (requireAutoScope && "full-access".equals(access)) {
+            return new T3Client.HttpResponse(
+                400,
+                "application/json",
+                null,
+                "{\"message\":\"That pairing code cannot grant this access (insufficient_scope).\"}");
+          }
+          String redirect =
+              auth.getString("redirect_uri") + "?code=auth-code-123&state=" + state;
+          return new T3Client.HttpResponse(
+              200, "application/json", null, new JSONObject().put("redirectTo", redirect).toString());
+        } catch (Exception e) {
+          throw new IOException(e);
+        }
+      }
+      if (url.endsWith("/oauth/mcp/token")) {
+        if (!body.contains("grant_type=authorization_code")
+            || !body.contains("code=auth-code-123")
+            || !body.contains("client_id=" + lastVerifierClientId)
+            || lastChallenge.isEmpty()) {
+          return new T3Client.HttpResponse(
+              400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        }
+        try {
+          String verifier = "";
+          for (String part : body.split("&")) {
+            if (part.startsWith("code_verifier=")) {
+              verifier = java.net.URLDecoder.decode(part.substring("code_verifier=".length()), "UTF-8");
+            }
+          }
+          byte[] digest =
+              java.security.MessageDigest.getInstance("SHA-256")
+                  .digest(verifier.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          String computedChallenge =
+              java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+          if (!lastChallenge.equals(computedChallenge)) {
+            return new T3Client.HttpResponse(
+                400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+          }
+        } catch (Exception e) {
+          throw new IOException(e);
+        }
+        return new T3Client.HttpResponse(
+            200,
+            "application/json",
+            null,
+            "{\"access_token\":\"t3mcp_exchanged\",\"token_type\":\"Bearer\",\"expires_in\":2592000}");
+      }
       if (url.endsWith("/oauth/token")) {
         return new T3Client.HttpResponse(
             200, "application/json", null, "{\"access_token\":\"t3at_exchanged\"}");
       }
       if (httpStatusOverride >= 400) {
-        return new T3Client.HttpResponse(httpStatusOverride, "application/json", null, "{}");
+        return new T3Client.HttpResponse(
+            httpStatusOverride, "application/json", null, httpErrorBodyOverride);
       }
       try {
         JSONObject req = new JSONObject(body);
@@ -85,32 +158,77 @@ public class T3ClientAndOutboxTest {
   }
 
   @Test
-  public void parsePairingInputExtractsFragmentQueryAndManualTokens() throws Exception {
+  public void parsePairingInputExtractsFragmentQueryAppLinksAndManualTokens() throws Exception {
     T3Client.PairingInput frag =
-        T3Client.parsePairingInput("https://my-box.ts.net:3773/pair#token=t3bs_abc123", "");
+        T3Client.parsePairingInput("https://my-box.ts.net:3773/pair#token=K9X4M2P7Q8W3", "");
     assertEquals("https://my-box.ts.net:3773", frag.baseUrl);
-    assertEquals("t3bs_abc123", frag.bootstrapToken);
+    assertEquals("K9X4M2P7Q8W3", frag.bootstrapToken);
     assertEquals("", frag.accessToken);
 
+    T3Client.PairingInput legacyFrag =
+        T3Client.parsePairingInput("https://my-box.ts.net:3773/pair#token=t3bs_abc123", "");
+    assertEquals("https://my-box.ts.net:3773", legacyFrag.baseUrl);
+    assertEquals("t3bs_abc123", legacyFrag.bootstrapToken);
+
     T3Client.PairingInput query =
-        T3Client.parsePairingInput("http://192.168.1.25:3773/pair?token=t3bs_xyz", "");
+        T3Client.parsePairingInput("http://192.168.1.25:3773/pair?token=P2Q3R4S5T6U7", "");
     assertEquals("http://192.168.1.25:3773", query.baseUrl);
-    assertEquals("t3bs_xyz", query.bootstrapToken);
+    assertEquals("P2Q3R4S5T6U7", query.bootstrapToken);
+
+    T3Client.PairingInput appLink =
+        T3Client.parsePairingInput(
+            "t3code://pair?pairingUrl=https%3A%2F%2Fbox.ts.net%3A3773%2Fpair%23token%3DK9X4M2P7Q8W3",
+            "");
+    assertEquals("https://box.ts.net:3773", appLink.baseUrl);
+    assertEquals("K9X4M2P7Q8W3", appLink.bootstrapToken);
+
+    T3Client.PairingInput hosted =
+        T3Client.parsePairingInput(
+            "https://app.t3.codes/pair?host=https%3A%2F%2Fbox.ts.net%3A3773#token=K9X4M2P7Q8W3",
+            "");
+    assertEquals("https://box.ts.net:3773", hosted.baseUrl);
+    assertEquals("K9X4M2P7Q8W3", hosted.bootstrapToken);
+
+    T3Client.PairingInput manualPairingCode =
+        T3Client.parsePairingInput("192.168.1.25:3773/", "k9x4-m2p7-q8w3");
+    assertEquals("http://192.168.1.25:3773", manualPairingCode.baseUrl);
+    assertEquals("K9X4M2P7Q8W3", manualPairingCode.bootstrapToken);
+    assertEquals("", manualPairingCode.accessToken);
 
     T3Client.PairingInput manual =
-        T3Client.parsePairingInput("192.168.1.25:3773/", "t3at_manual_token");
+        T3Client.parsePairingInput("192.168.1.25:3773/", "t3at_manual_long_bearer_token");
     assertEquals("http://192.168.1.25:3773", manual.baseUrl);
     assertEquals("", manual.bootstrapToken);
-    assertEquals("t3at_manual_token", manual.accessToken);
+    assertEquals("t3at_manual_long_bearer_token", manual.accessToken);
   }
 
   @Test
-  public void oauthExchangeAndMcpJsonAndSseLifecycle() throws Exception {
+  public void mcpOAuthExchangeScopeFallbackLegacyFallbackAndSseLifecycle() throws Exception {
     MockTransport transport = new MockTransport();
-    String access =
-        T3Client.exchangeBootstrapToken("http://100.64.0.1:3773", "t3bs_secret", transport);
-    assertEquals("t3at_exchanged", access);
-    assertTrue(transport.bodies.get(0).contains("subject_token=t3bs_secret"));
+    String mcpAccess =
+        T3Client.exchangeBootstrapToken("http://100.64.0.1:3773", "K9X4M2P7Q8W3", transport);
+    assertEquals("t3mcp_exchanged", mcpAccess);
+    assertTrue(transport.urls.get(0).endsWith("/oauth/mcp/register"));
+    assertTrue(transport.urls.get(1).endsWith("/oauth/mcp/decision"));
+    assertTrue(transport.urls.get(2).endsWith("/oauth/mcp/token"));
+
+    // Verify automatic full-access -> auto fallback when pairing code only holds orchestration scopes
+    MockTransport limitedTransport = new MockTransport();
+    limitedTransport.requireAutoScope = true;
+    String limitedAccess =
+        T3Client.exchangeBootstrapToken("http://100.64.0.1:3773", "K9X4M2P7Q8W3", limitedTransport);
+    assertEquals("t3mcp_exchanged", limitedAccess);
+    assertEquals(4, limitedTransport.urls.size());
+    assertTrue(limitedTransport.bodies.get(1).contains("\"full-access\""));
+    assertTrue(limitedTransport.bodies.get(2).contains("\"auto\""));
+
+    // Verify legacy /oauth/token fallback when /oauth/mcp/register returns 404
+    MockTransport legacyTransport = new MockTransport();
+    legacyTransport.legacyOnlyOAuth = true;
+    String legacyAccess =
+        T3Client.exchangeBootstrapToken("http://100.64.0.1:3773", "t3bs_secret", legacyTransport);
+    assertEquals("t3at_exchanged", legacyAccess);
+    assertTrue(legacyTransport.bodies.get(1).contains("subject_token=t3bs_secret"));
 
     transport.useSse = true;
     transport.toolResponses.put(
@@ -126,12 +244,26 @@ public class T3ClientAndOutboxTest {
                             .put("workspaceRoot", "/home/user/dev/kotodama")
                             .put("updatedAt", "2026-12-14T10:00:00Z"))));
 
-    T3Client client = new T3Client("http://100.64.0.1:3773", access, transport);
+    T3Client client = new T3Client("http://100.64.0.1:3773", mcpAccess, transport);
     List<T3Client.Project> projects = client.listProjects();
     assertEquals(1, projects.size());
     assertEquals("p1", projects.get(0).id);
     assertTrue(transport.deletedUrls.contains("http://100.64.0.1:3773/mcp"));
-    assertEquals("sess-1", transport.headersList.get(3).get("mcp-session-id"));
+    assertEquals(
+        "sess-1",
+        transport.headersList.get(transport.headersList.size() - 1).get("mcp-session-id"));
+
+    MockTransport errTransport = new MockTransport();
+    errTransport.httpStatusOverride = 401;
+    errTransport.httpErrorBodyOverride =
+        "{\"error_description\":\"Only MCP client sessions are accepted here.\"}";
+    T3Client badClient = new T3Client("http://100.64.0.1:3773", "non_mcp", errTransport);
+    try {
+      badClient.testConnection();
+      fail("Expected 401 T3Exception");
+    } catch (T3Client.T3Exception expected) {
+      assertTrue(expected.getMessage().contains("not an MCP client session"));
+    }
   }
 
   @Test

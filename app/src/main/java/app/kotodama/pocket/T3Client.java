@@ -6,16 +6,27 @@ import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.*;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Remote T3 Code client communicating over Streamable HTTP MCP (/mcp) and OAuth2 token exchange
- * (/oauth/token) for `t3 pair` URLs or manual bearer tokens.
+ * Remote T3 Code client communicating over Streamable HTTP MCP (/mcp) and MCP OAuth pairing-code
+ * exchange (/oauth/mcp/register -> /oauth/mcp/decision -> /oauth/mcp/token), with legacy
+ * /oauth/token fallback.
  */
 final class T3Client {
   static final String PROTOCOL_VERSION = "2025-06-18";
+  private static final String REDIRECT_URI = "http://127.0.0.1/kotodama-pocket";
+  private static final Pattern SCHEME_PREFIX = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://.*");
+  private static final Pattern APP_PAIR_LINK =
+      Pattern.compile("^t3code[a-z0-9-]*://pair(?:[/?#]|$)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern PAIRING_CODE_PATTERN =
+      Pattern.compile("^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}$", Pattern.CASE_INSENSITIVE);
+  private static final SecureRandom RANDOM = new SecureRandom();
 
   interface Transport {
     HttpResponse post(String url, Map<String, String> headers, String body) throws IOException;
@@ -160,12 +171,30 @@ final class T3Client {
 
   static PairingInput parsePairingInput(String urlOrPairingLink, String manualToken)
       throws T3Exception {
-    String raw = urlOrPairingLink == null ? "" : urlOrPairingLink.trim();
+    return parsePairingInputInternal(urlOrPairingLink, manualToken, 0);
+  }
+
+  private static PairingInput parsePairingInputInternal(
+      String urlOrPairingLink, String manualToken, int depth) throws T3Exception {
+    String raw = trimWrapping(urlOrPairingLink);
     String tok = manualToken == null ? "" : manualToken.trim();
     if (raw.isEmpty()) {
       throw new T3Exception("Enter a T3 server URL or pairing link.", 0, false);
     }
-    if (!raw.startsWith("http://") && !raw.startsWith("https://")) {
+    if (depth < 2 && APP_PAIR_LINK.matcher(raw).find()) {
+      URI appUri;
+      try {
+        appUri = URI.create(raw);
+      } catch (IllegalArgumentException e) {
+        throw new T3Exception("Invalid T3 pairing link.", 0, false);
+      }
+      String nested = extractQueryParam(appUri.getRawQuery(), "pairingUrl", "pairing_url");
+      if (nested.isEmpty()) {
+        throw new T3Exception("T3 pairing link is missing pairingUrl.", 0, false);
+      }
+      return parsePairingInputInternal(nested, tok, depth + 1);
+    }
+    if (!SCHEME_PREFIX.matcher(raw).matches()) {
       raw = "http://" + raw;
     }
     URI uri;
@@ -179,39 +208,271 @@ final class T3Client {
     if (scheme == null || host == null || host.isEmpty()) {
       throw new T3Exception("Invalid T3 server URL.", 0, false);
     }
-    int port = uri.getPort();
-    StringBuilder origin = new StringBuilder();
-    origin.append(scheme.toLowerCase(Locale.US)).append("://").append(host);
-    if (port > 0) origin.append(":").append(port);
-    String path = uri.getPath();
-    if (path != null && !path.isEmpty() && !"/".equals(path)) {
-      if (path.endsWith("/pair")) {
-        path = path.substring(0, path.length() - "/pair".length());
-      } else if (path.endsWith("/mcp")) {
-        path = path.substring(0, path.length() - "/mcp".length());
-      }
-      if (!path.isEmpty() && !"/".equals(path)) {
-        if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
-        origin.append(path);
-      }
+    String lowerScheme = scheme.toLowerCase(Locale.US);
+    if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) {
+      throw new T3Exception("T3 server URL must use http or https.", 0, false);
     }
 
+    String hostedTarget = extractQueryParam(uri.getRawQuery(), "host");
+    if (hostedTarget.isEmpty()) hostedTarget = extractQueryParam(uri.getRawFragment(), "host");
     String extractedToken = extractTokenParam(uri.getRawFragment());
     if (extractedToken.isEmpty()) extractedToken = extractTokenParam(uri.getRawQuery());
+
+    boolean isPairPath = false;
+    String origin;
+    if (!hostedTarget.isEmpty()) {
+      origin = parseOriginOnly(hostedTarget);
+      isPairPath = true;
+    } else {
+      StringBuilder originBuf = new StringBuilder();
+      originBuf.append(lowerScheme).append("://").append(host);
+      int port = uri.getPort();
+      if (port > 0) originBuf.append(":").append(port);
+      String path = uri.getPath();
+      if (path != null && !path.isEmpty() && !"/".equals(path)) {
+        if (path.endsWith("/pair")) {
+          isPairPath = true;
+          path = path.substring(0, path.length() - "/pair".length());
+        } else if (path.endsWith("/mcp")) {
+          path = path.substring(0, path.length() - "/mcp".length());
+        }
+        if (!path.isEmpty() && !"/".equals(path)) {
+          if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+          originBuf.append(path);
+        }
+      }
+      origin = originBuf.toString();
+    }
+
+    boolean tokenFromUrl = tok.isEmpty() && !extractedToken.isEmpty();
     String effectiveToken = !tok.isEmpty() ? tok : extractedToken;
     if (effectiveToken.isEmpty()) {
-      throw new T3Exception("Enter a pairing token or bearer access token.", 0, false);
+      throw new T3Exception("Enter a pairing code or bearer access token.", 0, false);
     }
-    if (effectiveToken.startsWith("t3bs_")) {
-      return new PairingInput(origin.toString(), effectiveToken, "");
+
+    String normalizedPairing = normalizePairingCodeIfApplicable(effectiveToken);
+    if (tokenFromUrl || isPairPath || normalizedPairing != null) {
+      String pairingCode = normalizedPairing != null ? normalizedPairing : effectiveToken;
+      return new PairingInput(origin, pairingCode, "");
     }
-    return new PairingInput(origin.toString(), "", effectiveToken);
+    return new PairingInput(origin, "", effectiveToken);
+  }
+
+  private static String parseOriginOnly(String rawHost) throws T3Exception {
+    String candidate = trimWrapping(rawHost);
+    if (!SCHEME_PREFIX.matcher(candidate).matches()) {
+      candidate = "https://" + candidate;
+    }
+    URI uri;
+    try {
+      uri = URI.create(candidate);
+    } catch (IllegalArgumentException e) {
+      throw new T3Exception("Invalid T3 host URL in pairing link.", 0, false);
+    }
+    String scheme = uri.getScheme();
+    String host = uri.getHost();
+    if (scheme == null || host == null || host.isEmpty()) {
+      throw new T3Exception("Invalid T3 host URL in pairing link.", 0, false);
+    }
+    String lower = scheme.toLowerCase(Locale.US);
+    if (!"http".equals(lower) && !"https".equals(lower)) {
+      throw new T3Exception("T3 host URL must use http or https.", 0, false);
+    }
+    StringBuilder out = new StringBuilder();
+    out.append(lower).append("://").append(host);
+    if (uri.getPort() > 0) out.append(":").append(uri.getPort());
+    String path = uri.getPath();
+    if (path != null && !path.isEmpty() && !"/".equals(path)) {
+      if (path.endsWith("/pair")) path = path.substring(0, path.length() - "/pair".length());
+      else if (path.endsWith("/mcp")) path = path.substring(0, path.length() - "/mcp".length());
+      if (!path.isEmpty() && !"/".equals(path)) {
+        if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        out.append(path);
+      }
+    }
+    return out.toString();
+  }
+
+  private static String trimWrapping(String s) {
+    if (s == null) return "";
+    String out = s.trim();
+    if (out.length() >= 2
+        && ((out.startsWith("<") && out.endsWith(">"))
+            || (out.startsWith("\"") && out.endsWith("\""))
+            || (out.startsWith("'") && out.endsWith("'")))) {
+      out = out.substring(1, out.length() - 1).trim();
+    }
+    return out;
+  }
+
+  private static String normalizePairingCodeIfApplicable(String token) {
+    if (token == null) return null;
+    String trimmed = token.trim();
+    if (trimmed.startsWith("t3bs_")) return trimmed;
+    if (PAIRING_CODE_PATTERN.matcher(trimmed).matches()) {
+      return trimmed.toUpperCase(Locale.US);
+    }
+    String compact = trimmed.replace("-", "").replace(" ", "");
+    if (trimmed.length() <= 16
+        && compact.length() == 12
+        && PAIRING_CODE_PATTERN.matcher(compact).matches()) {
+      return compact.toUpperCase(Locale.US);
+    }
+    return null;
   }
 
   static String exchangeBootstrapToken(String baseUrl, String bootstrapToken, Transport transport)
       throws T3Exception {
     Transport http = transport != null ? transport : defaultTransport();
-    String url = Credentials.normalizeServerUrl(baseUrl) + "/oauth/token";
+    String origin = Credentials.normalizeServerUrl(baseUrl);
+    try {
+      String clientId = registerMcpOAuthClient(origin, http);
+      if (clientId == null) {
+        return exchangeLegacyBootstrapToken(origin, bootstrapToken, http);
+      }
+      String verifier = randomBase64Url(32);
+      String challenge = sha256Base64Url(verifier);
+      String state = randomBase64Url(16);
+
+      String authCode =
+          requestMcpApprovalCode(
+              origin, clientId, challenge, state, bootstrapToken, "full-access", http);
+      String tokenUrl = origin + "/oauth/mcp/token";
+      String form =
+          "grant_type="
+              + urlEncode("authorization_code")
+              + "&code="
+              + urlEncode(authCode)
+              + "&redirect_uri="
+              + urlEncode(REDIRECT_URI)
+              + "&client_id="
+              + urlEncode(clientId)
+              + "&code_verifier="
+              + urlEncode(verifier);
+      Map<String, String> headers = new LinkedHashMap<>();
+      headers.put("Content-Type", "application/x-www-form-urlencoded");
+      headers.put("Accept", "application/json");
+      HttpResponse res = http.post(tokenUrl, headers, form);
+      if (res.status < 200 || res.status >= 300) {
+        String msg = extractOAuthError(res.body);
+        throw new T3Exception(
+            msg != null ? msg : "MCP OAuth token exchange failed (HTTP " + res.status + ").",
+            res.status,
+            res.status >= 500 || res.status == 429);
+      }
+      JSONObject json = new JSONObject(res.body);
+      String accessToken = json.optString("access_token", "").trim();
+      if (accessToken.isEmpty()) {
+        throw new T3Exception("T3 pairing response did not include access_token.", res.status, false);
+      }
+      return accessToken;
+    } catch (T3Exception e) {
+      throw e;
+    } catch (IOException e) {
+      throw new T3Exception("Cannot reach T3 server for pairing: " + e.getMessage(), 0, true);
+    } catch (Exception e) {
+      throw new T3Exception("Invalid pairing response from T3 server: " + e.getMessage(), 0, false);
+    }
+  }
+
+  private static String registerMcpOAuthClient(String origin, Transport http) throws Exception {
+    String url = origin + "/oauth/mcp/register";
+    JSONObject payload = new JSONObject();
+    payload.put("client_name", "Kotodama Pocket");
+    payload.put("redirect_uris", new JSONArray().put(REDIRECT_URI));
+    payload.put("token_endpoint_auth_method", "none");
+
+    Map<String, String> headers = new LinkedHashMap<>();
+    headers.put("Content-Type", "application/json");
+    headers.put("Accept", "application/json");
+    HttpResponse res = http.post(url, headers, payload.toString());
+    if (res.status == 404 || res.status == 405) {
+      return null;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      String msg = extractOAuthError(res.body);
+      throw new T3Exception(
+          msg != null ? msg : "T3 client registration failed (HTTP " + res.status + ").",
+          res.status,
+          res.status >= 500 || res.status == 429);
+    }
+    JSONObject json = new JSONObject(res.body);
+    String clientId = json.optString("client_id", "").trim();
+    if (clientId.isEmpty()) {
+      throw new T3Exception("T3 registration response did not include client_id.", res.status, false);
+    }
+    return clientId;
+  }
+
+  private static String requestMcpApprovalCode(
+      String origin,
+      String clientId,
+      String challenge,
+      String state,
+      String pairingCode,
+      String accessLevel,
+      Transport http)
+      throws Exception {
+    String url = origin + "/oauth/mcp/decision";
+    JSONObject authorization = new JSONObject();
+    authorization.put("response_type", "code");
+    authorization.put("client_id", clientId);
+    authorization.put("redirect_uri", REDIRECT_URI);
+    authorization.put("code_challenge", challenge);
+    authorization.put("code_challenge_method", "S256");
+    authorization.put("state", state);
+
+    JSONObject decision = new JSONObject();
+    decision.put("_tag", "pairing-code");
+    decision.put("access", accessLevel);
+    decision.put("code", pairingCode);
+
+    JSONObject body = new JSONObject();
+    body.put("authorization", authorization);
+    body.put("decision", decision);
+
+    Map<String, String> headers = new LinkedHashMap<>();
+    headers.put("Content-Type", "application/json");
+    headers.put("Accept", "application/json");
+    HttpResponse res = http.post(url, headers, body.toString());
+    if (res.status < 200 || res.status >= 300) {
+      String msg = extractOAuthError(res.body);
+      if ("full-access".equals(accessLevel)
+          && msg != null
+          && (msg.toLowerCase(Locale.US).contains("insufficient")
+              || msg.toLowerCase(Locale.US).contains("cannot grant")
+              || msg.toLowerCase(Locale.US).contains("scope"))) {
+        return requestMcpApprovalCode(
+            origin, clientId, challenge, state, pairingCode, "auto", http);
+      }
+      throw new T3Exception(
+          msg != null ? msg : "T3 rejected the pairing code (HTTP " + res.status + ").",
+          res.status,
+          res.status >= 500 || res.status == 429);
+    }
+    JSONObject json = new JSONObject(res.body);
+    String redirectTo = json.optString("redirectTo", "").trim();
+    if (redirectTo.isEmpty()) {
+      throw new T3Exception("T3 approval response did not include redirectTo.", res.status, false);
+    }
+    URI redirectUri = URI.create(redirectTo);
+    String query = redirectUri.getRawQuery();
+    String code = extractQueryParam(query, "code");
+    if (code.isEmpty()) {
+      String errDesc = extractQueryParam(query, "error_description", "error");
+      throw new T3Exception(
+          !errDesc.isEmpty() ? errDesc : "T3 server refused pairing approval.", res.status, false);
+    }
+    String returnedState = extractQueryParam(query, "state");
+    if (!state.equals(returnedState)) {
+      throw new T3Exception("T3 pairing verification state mismatch.", res.status, false);
+    }
+    return code;
+  }
+
+  private static String exchangeLegacyBootstrapToken(
+      String origin, String bootstrapToken, Transport http) throws Exception {
+    String url = origin + "/oauth/token";
     String form =
         "grant_type="
             + urlEncode("urn:ietf:params:oauth:grant-type:token-exchange")
@@ -230,28 +491,20 @@ final class T3Client {
     Map<String, String> headers = new LinkedHashMap<>();
     headers.put("Content-Type", "application/x-www-form-urlencoded");
     headers.put("Accept", "application/json");
-    try {
-      HttpResponse res = http.post(url, headers, form);
-      if (res.status < 200 || res.status >= 300) {
-        String msg = extractOAuthError(res.body);
-        throw new T3Exception(
-            msg != null ? msg : "Pairing failed (HTTP " + res.status + ").",
-            res.status,
-            res.status >= 500 || res.status == 429);
-      }
-      JSONObject json = new JSONObject(res.body);
-      String accessToken = json.optString("access_token", "").trim();
-      if (accessToken.isEmpty()) {
-        throw new T3Exception("T3 pairing response did not include access_token.", res.status, false);
-      }
-      return accessToken;
-    } catch (T3Exception e) {
-      throw e;
-    } catch (IOException e) {
-      throw new T3Exception("Cannot reach T3 server for pairing: " + e.getMessage(), 0, true);
-    } catch (Exception e) {
-      throw new T3Exception("Invalid pairing response from T3 server.", 0, false);
+    HttpResponse res = http.post(url, headers, form);
+    if (res.status < 200 || res.status >= 300) {
+      String msg = extractOAuthError(res.body);
+      throw new T3Exception(
+          msg != null ? msg : "Pairing failed (HTTP " + res.status + ").",
+          res.status,
+          res.status >= 500 || res.status == 429);
     }
+    JSONObject json = new JSONObject(res.body);
+    String accessToken = json.optString("access_token", "").trim();
+    if (accessToken.isEmpty()) {
+      throw new T3Exception("T3 pairing response did not include access_token.", res.status, false);
+    }
+    return accessToken;
   }
 
   List<Project> listProjects() throws T3Exception {
@@ -487,13 +740,32 @@ final class T3Client {
 
   private static void checkHttpStatus(HttpResponse res) throws T3Exception {
     if (res.status == 401 || res.status == 403) {
+      String detail = extractOAuthError(res.body);
+      if (detail != null && detail.contains("Only MCP client sessions are accepted here")) {
+        throw new T3Exception(
+            "T3 rejected this token for /mcp (not an MCP client session). Pair again with a"
+                + " /pair link or pairing code.",
+            res.status,
+            false);
+      }
+      if (detail != null && !detail.isEmpty() && !"invalid_mcp_token".equals(detail)) {
+        throw new T3Exception(
+            "T3 server rejected the bearer token (" + detail + "). Pair again in Setup.",
+            res.status,
+            false);
+      }
       throw new T3Exception(
           "T3 server rejected the bearer token. Pair again in Setup.", res.status, false);
     }
     if (res.status < 200 || res.status >= 300) {
       boolean retryable = res.status == 429 || res.status >= 500;
+      String detail = extractOAuthError(res.body);
       throw new T3Exception(
-          "T3 server error (HTTP " + res.status + ").", res.status, retryable);
+          detail != null
+              ? "T3 server error (HTTP " + res.status + ": " + detail + ")."
+              : "T3 server error (HTTP " + res.status + ").",
+          res.status,
+          retryable);
     }
   }
 
@@ -542,17 +814,23 @@ final class T3Client {
   }
 
   private static String extractTokenParam(String raw) {
+    return extractQueryParam(raw, "token", "bootstrap_token", "pairing_token", "code");
+  }
+
+  private static String extractQueryParam(String raw, String... keys) {
     if (raw == null || raw.isEmpty()) return "";
-    for (String part : raw.split("&")) {
-      int eq = part.indexOf('=');
-      if (eq <= 0) continue;
-      String key = part.substring(0, eq).trim();
-      String val = part.substring(eq + 1).trim();
-      if ("token".equals(key) || "bootstrap_token".equals(key)) {
-        try {
-          return java.net.URLDecoder.decode(val, "UTF-8");
-        } catch (Exception e) {
-          return val;
+    for (String target : keys) {
+      for (String part : raw.split("&")) {
+        int eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        String key = part.substring(0, eq).trim();
+        String val = part.substring(eq + 1).trim();
+        if (target.equals(key)) {
+          try {
+            return java.net.URLDecoder.decode(val, "UTF-8").trim();
+          } catch (Exception e) {
+            return val;
+          }
         }
       }
     }
@@ -560,15 +838,32 @@ final class T3Client {
   }
 
   private static String extractOAuthError(String body) {
+    if (body == null || body.trim().isEmpty()) return null;
     try {
       JSONObject json = new JSONObject(body);
       String desc = json.optString("error_description", "").trim();
       if (!desc.isEmpty()) return desc;
+      String msg = json.optString("message", "").trim();
+      if (!msg.isEmpty()) return msg;
+      String reason = json.optString("reason", "").trim();
+      if (!reason.isEmpty()) return reason;
       String err = json.optString("error", "").trim();
       return err.isEmpty() ? null : err;
     } catch (Exception e) {
       return null;
     }
+  }
+
+  private static String randomBase64Url(int numBytes) {
+    byte[] buf = new byte[numBytes];
+    RANDOM.nextBytes(buf);
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(buf);
+  }
+
+  private static String sha256Base64Url(String input) throws Exception {
+    MessageDigest md = MessageDigest.getInstance("SHA-256");
+    byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
   }
 
   private static String urlEncode(String s) {

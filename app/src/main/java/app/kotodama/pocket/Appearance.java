@@ -136,6 +136,7 @@ final class Appearance {
     boolean light = !dark(activity);
     window.setStatusBarColor(bg);
     window.setNavigationBarColor(bg);
+    window.getDecorView();
     if (Build.VERSION.SDK_INT >= 30) {
       WindowInsetsController controller = window.getInsetsController();
       if (controller != null) {

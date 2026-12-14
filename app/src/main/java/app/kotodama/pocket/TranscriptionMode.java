@@ -3,14 +3,16 @@ package app.kotodama.pocket;
 import android.content.Context;
 
 enum TranscriptionMode {
-  AUTO("Auto (Groq, local fallback)"),
-  GROQ("Groq only"),
-  LOCAL("Local on-device");
+  AUTO("Auto (Groq, local fallback)", "Auto"),
+  GROQ("Groq only", "Groq"),
+  LOCAL("Local on-device", "Local");
 
   final String label;
+  final String shortLabel;
 
-  TranscriptionMode(String label) {
+  TranscriptionMode(String label, String shortLabel) {
     this.label = label;
+    this.shortLabel = shortLabel;
   }
 
   static TranscriptionMode load(Context context) {
@@ -27,4 +29,10 @@ enum TranscriptionMode {
   void save(Context context) {
     context.getSharedPreferences("transcription", 0).edit().putString("mode", name()).apply();
   }
+
+  TranscriptionMode next() {
+    TranscriptionMode[] all = values();
+    return all[(ordinal() + 1) % all.length];
+  }
 }
+

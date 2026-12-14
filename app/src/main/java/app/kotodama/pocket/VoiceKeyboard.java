@@ -1,25 +1,56 @@
 package app.kotodama.pocket;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.view.inputmethod.*;
-import android.widget.*;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.Chronometer;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import app.kotodama.pocket.DictationService.State;
-
 
 public final class VoiceKeyboard extends InputMethodService {
   static VoiceKeyboard current;
-  private boolean drawnDark, protectedField = true;
+  private boolean drawnDark, drawnDynamic, protectedField = true;
   private int drawnAccent;
+
+  private LinearLayout statusCard;
+  private GradientDrawable statusCardBg, timerBg;
+  private ImageView statusIcon;
   private TextView message;
   private Chronometer timer;
-  private Button action, cancel, t3Chip;
+  private WaveformView waveform;
+  private ProgressBar pickerProgress;
+
+  private HorizontalScrollView quickStrip;
+  private Button modeChip, t3Chip, issueChip;
+
+  private LinearLayout pickerContainer;
   private ScrollView pickerScroll;
   private LinearLayout pickerList;
+
+  private Button action, cancel;
+  private GradientDrawable actionShape;
+
   private Object editor;
   private String currentPackage;
   private int drawnPickerTicket = -1;
@@ -34,42 +65,130 @@ public final class VoiceKeyboard extends InputMethodService {
   public View onCreateInputView() {
     drawnAccent = Appearance.accent(this);
     drawnDark = Appearance.dark(this);
-    android.content.Context themed =
-        new android.view.ContextThemeWrapper(this, Appearance.style(this));
+    drawnDynamic = Appearance.dynamic(this);
+    Context themed = new android.view.ContextThemeWrapper(this, Appearance.style(this));
+
     LinearLayout panel = new LinearLayout(themed);
     panel.setOrientation(LinearLayout.VERTICAL);
-    int pad = Math.round(12 * getResources().getDisplayMetrics().density);
-    panel.setPadding(pad, pad, pad, pad);
+    panel.setPadding(dp(14), dp(12), dp(14), dp(14));
+    // DeviceChecks verifies ((ColorDrawable) action.getParent().getBackground()).getColor() == paper.
     panel.setBackgroundColor(Appearance.paper(this));
+
+    // Top status & live visualizer card
+    statusCard = new LinearLayout(themed);
+    statusCard.setOrientation(LinearLayout.VERTICAL);
+    statusCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+    statusCardBg = cardDrawable(Appearance.surfaceAlt(this), Appearance.border(this), 18);
+    statusCard.setBackground(statusCardBg);
+
+    LinearLayout headerRow = new LinearLayout(themed);
+    headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+    statusIcon = new ImageView(themed);
+    statusIcon.setImageResource(R.drawable.soundmark);
+    statusIcon.setColorFilter(Appearance.accent(this));
+    LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(20), dp(20));
+    iconParams.setMarginEnd(dp(10));
+    headerRow.addView(statusIcon, iconParams);
+
     message = new TextView(themed);
     message.setTextColor(Appearance.ink(this));
-    message.setTextSize(20);
-    message.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    message.setPadding(dp(6), dp(2), dp(6), dp(8));
+    message.setTextSize(17);
+    message.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    message.setMaxLines(2);
+    message.setEllipsize(TextUtils.TruncateAt.END);
     message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-    LinearLayout header = new LinearLayout(themed);
-    header.setGravity(android.view.Gravity.CENTER_VERTICAL);
-    header.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
-    timer = new Chronometer(themed);
-    timer.setTextSize(19);
-    timer.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
-    timer.setPadding(dp(8), 0, dp(8), dp(6));
-    header.addView(timer);
-    panel.addView(header);
+    headerRow.addView(message, new LinearLayout.LayoutParams(0, -2, 1f));
 
-    t3Chip = pillButton(themed, "");
+    timer = new Chronometer(themed);
+    timer.setTextSize(14);
+    timer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+    timer.setPadding(dp(10), dp(4), dp(10), dp(4));
+    timerBg = cardDrawable(Appearance.dangerSoft(this), Appearance.withAlpha(Appearance.danger(this), 90), 12);
+    timer.setBackground(timerBg);
+    LinearLayout.LayoutParams timerParams = new LinearLayout.LayoutParams(-2, -2);
+    timerParams.setMarginStart(dp(8));
+    headerRow.addView(timer, timerParams);
+
+    statusCard.addView(headerRow);
+
+    waveform = new WaveformView(themed);
+    waveform.setLevelSource(
+        () -> DictationService.active != null ? DictationService.active.audioLevel() : 0f);
+    LinearLayout.LayoutParams waveParams = new LinearLayout.LayoutParams(-1, dp(26));
+    waveParams.topMargin = dp(8);
+    waveform.setVisibility(View.GONE);
+    statusCard.addView(waveform, waveParams);
+
+    pickerProgress =
+        new ProgressBar(themed, null, android.R.attr.progressBarStyleHorizontal);
+    pickerProgress.setIndeterminate(false);
+    pickerProgress.setMax(8);
+    pickerProgress.setProgress(8);
+    styleHorizontalProgress(pickerProgress);
+    LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-1, dp(4));
+    progressParams.topMargin = dp(8);
+    pickerProgress.setVisibility(View.GONE);
+    statusCard.addView(pickerProgress, progressParams);
+
+    LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+    cardParams.bottomMargin = dp(8);
+    panel.addView(statusCard, cardParams);
+
+    // Quick-control pill bar (Mode cycler, T3 route cycler, pending recovery chip)
+    quickStrip = new HorizontalScrollView(themed);
+    quickStrip.setHorizontalScrollBarEnabled(false);
+    quickStrip.setOverScrollMode(View.OVER_SCROLL_NEVER);
+    LinearLayout quickRow = new LinearLayout(themed);
+    quickRow.setOrientation(LinearLayout.HORIZONTAL);
+    quickRow.setGravity(Gravity.CENTER_VERTICAL);
+
+    modeChip = compactChip(themed, "");
+    modeChip.setOnClickListener(
+        v -> {
+          haptic(v);
+          TranscriptionMode next = TranscriptionMode.load(this).next();
+          next.save(this);
+          draw();
+        });
+    quickRow.addView(modeChip);
+
+    t3Chip = compactChip(themed, "");
     t3Chip.setOnClickListener(
         v -> {
+          haptic(v);
           T3Route next = T3Route.load(this).next();
           next.save(this);
           draw();
         });
-    LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(-1, -2);
-    chipParams.bottomMargin = dp(6);
-    panel.addView(t3Chip, chipParams);
+    LinearLayout.LayoutParams t3ChipParams = new LinearLayout.LayoutParams(-2, -2);
+    t3ChipParams.setMarginStart(dp(6));
+    quickRow.addView(t3Chip, t3ChipParams);
+
+    issueChip = warningChip(themed, "");
+    issueChip.setOnClickListener(
+        v -> {
+          haptic(v);
+          openSetup();
+        });
+    LinearLayout.LayoutParams issueParams = new LinearLayout.LayoutParams(-2, -2);
+    issueParams.setMarginStart(dp(6));
+    quickRow.addView(issueChip, issueParams);
+
+    quickStrip.addView(quickRow);
+    LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, -2);
+    stripParams.bottomMargin = dp(8);
+    panel.addView(quickStrip, stripParams);
+
+    // In-keyboard Kotodama chat picker (State.PICK_CHAT)
+    pickerContainer = new LinearLayout(themed);
+    pickerContainer.setOrientation(LinearLayout.VERTICAL);
+    pickerContainer.setPadding(dp(8), dp(8), dp(8), dp(4));
+    pickerContainer.setBackground(
+        cardDrawable(Appearance.surface(this), Appearance.border(this), 18));
 
     pickerScroll = new ScrollView(themed);
+    pickerScroll.setVerticalScrollBarEnabled(true);
     pickerScroll.setOnTouchListener(
         (v, ev) -> {
           if (DictationService.active != null) DictationService.active.disarmPickerTimer();
@@ -78,90 +197,211 @@ public final class VoiceKeyboard extends InputMethodService {
     pickerList = new LinearLayout(themed);
     pickerList.setOrientation(LinearLayout.VERTICAL);
     pickerScroll.addView(pickerList);
-    LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, dp(196));
-    scrollParams.bottomMargin = dp(6);
-    panel.addView(pickerScroll, scrollParams);
+    pickerContainer.addView(pickerScroll, new LinearLayout.LayoutParams(-1, dp(194)));
 
-    action = button(panel, "Record", this::act);
+    LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(-1, -2);
+    pickerParams.bottomMargin = dp(8);
+    panel.addView(pickerContainer, pickerParams);
+
+    // Primary dictation CTA MUST remain direct child of panel for DeviceChecks theme assertion.
+    action = createPrimaryButton(panel);
+
+    // Bottom secondary bar: Cancel, Back to typing, Setup
     LinearLayout row = new LinearLayout(themed);
-    panel.addView(row);
-    row.setPadding(0, dp(6), 0, 0);
-    cancel = button(row, "Cancel", () -> DictationService.cancelSession());
-    button(row, "Back to typing", this::back);
-    button(
-        row,
-        "Setup",
-        () -> startActivity(new Intent(this, Setup.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+    row.setOrientation(LinearLayout.HORIZONTAL);
+    LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+    rowParams.topMargin = dp(8);
+    panel.addView(row, rowParams);
+
+    cancel = secondaryButton(row, "Cancel", 0, () -> DictationService.cancelSession());
+    secondaryButton(row, "Back to typing", R.drawable.ic_keyboard, this::back);
+    secondaryButton(row, "Setup", 0, this::openSetup);
+
     drawnPickerTicket = -1;
     draw();
     return panel;
   }
 
-  private Button pillButton(android.content.Context themed, String text) {
-    Button b = new Button(themed);
-    b.setText(text);
+  private Button createPrimaryButton(LinearLayout panel) {
+    Button b = new Button(panel.getContext());
     b.setAllCaps(false);
-    int accent = Appearance.accent(this);
-    int fill =
-        android.graphics.Color.argb(
-            24,
-            android.graphics.Color.red(accent),
-            android.graphics.Color.green(accent),
-            android.graphics.Color.blue(accent));
-    android.graphics.drawable.GradientDrawable shape =
-        new android.graphics.drawable.GradientDrawable();
-    shape.setColor(fill);
-    shape.setCornerRadius(dp(12));
+    b.setText("🎙 Record");
+    b.setOnClickListener(
+        v -> {
+          haptic(v);
+          act();
+        });
+    actionShape = new GradientDrawable();
+    actionShape.setCornerRadius(dp(22));
+    actionShape.setColor(Appearance.accent(this));
     b.setBackground(
-        new android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(0x44888888), shape, null));
-    b.setTextColor(Appearance.ink(this));
-    b.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    b.setTextSize(13);
-    b.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
-    b.setPadding(dp(12), dp(6), dp(12), dp(6));
-    b.setMinHeight(dp(36));
+        new RippleDrawable(
+            ColorStateList.valueOf(Appearance.withAlpha(0xffffffff, 64)), actionShape, null));
+    b.setTextColor(Appearance.onAccent(this));
+    b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+    b.setTextSize(18);
+    b.setPadding(dp(14), dp(6), dp(14), dp(6));
+    b.setMinHeight(dp(60));
     b.setStateListAnimator(null);
+    b.setElevation(dp(2));
+    panel.addView(b, new LinearLayout.LayoutParams(-1, -2));
     return b;
   }
 
-  private Button button(LinearLayout parent, String text, Runnable run) {
+  private Button secondaryButton(
+      LinearLayout parent, String text, int iconRes, Runnable run) {
     Button b = new Button(parent.getContext());
     b.setText(text);
     b.setAllCaps(false);
-    b.setOnClickListener(v -> run.run());
-    boolean primary = parent.getOrientation() == LinearLayout.VERTICAL;
-    int accent = Appearance.accent(this);
-    int fill =
-        primary
-            ? accent
-            : android.graphics.Color.argb(
-                28,
-                android.graphics.Color.red(accent),
-                android.graphics.Color.green(accent),
-                android.graphics.Color.blue(accent));
-    android.graphics.drawable.GradientDrawable shape =
-        new android.graphics.drawable.GradientDrawable();
-    shape.setColor(fill);
-    shape.setCornerRadius(dp(primary ? 20 : 15));
+    b.setSingleLine(true);
+    b.setEllipsize(TextUtils.TruncateAt.END);
+    b.setOnClickListener(
+        v -> {
+          haptic(v);
+          run.run();
+        });
+    GradientDrawable shape = cardDrawable(Appearance.surface(this), Appearance.border(this), 15);
     b.setBackground(
-        new android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(0x44888888), shape, null));
-    b.setTextColor(
-        primary ? (Appearance.dark(this) ? 0xff101713 : 0xffffffff) : Appearance.ink(this));
-    b.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    b.setTextSize(primary ? 19 : 14);
-    b.setPadding(dp(5), dp(3), dp(5), dp(3));
+        new RippleDrawable(
+            ColorStateList.valueOf(Appearance.accentSoft(this)), shape, null));
+    b.setTextColor(Appearance.ink(this));
+    b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    b.setTextSize(13);
+    b.setPadding(dp(8), dp(4), dp(8), dp(4));
     b.setMinWidth(0);
     b.setMinimumWidth(0);
-    b.setMinHeight(dp(primary ? 64 : 48));
-    LinearLayout.LayoutParams params =
-        new LinearLayout.LayoutParams(primary ? -1 : 0, -2, primary ? 0f : 1f);
-    if (!primary && parent.getChildCount() > 0) params.setMarginStart(dp(6));
+    b.setMinHeight(dp(46));
+    b.setStateListAnimator(null);
+    if (iconRes != 0) {
+      Drawable icon = getDrawable(iconRes);
+      if (icon != null) {
+        icon = icon.mutate();
+        icon.setBounds(0, 0, dp(16), dp(16));
+        icon.setTint(Appearance.inkMuted(this));
+        b.setCompoundDrawablesRelative(icon, null, null, null);
+        b.setCompoundDrawablePadding(dp(5));
+      }
+    }
+    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1f);
+    if (parent.getChildCount() > 0) params.setMarginStart(dp(6));
     parent.addView(b, params);
     return b;
+  }
+
+  private Button compactChip(Context themed, String text) {
+    return styledChip(
+        themed,
+        text,
+        Appearance.surface(this),
+        Appearance.border(this),
+        Appearance.ink(this),
+        R.drawable.soundmark);
+  }
+
+  private Button warningChip(Context themed, String text) {
+    return styledChip(
+        themed,
+        text,
+        Appearance.warningSoft(this),
+        Appearance.withAlpha(Appearance.warning(this), 96),
+        Appearance.warning(this),
+        R.drawable.ic_warning);
+  }
+
+  private Button styledChip(
+      Context themed, String text, int fill, int stroke, int inkColor, int iconRes) {
+    Button b = new Button(themed);
+    b.setText(text);
+    b.setAllCaps(false);
+    b.setSingleLine(true);
+    b.setEllipsize(TextUtils.TruncateAt.END);
+    GradientDrawable shape = cardDrawable(fill, stroke, 12);
+    b.setBackground(
+        new RippleDrawable(ColorStateList.valueOf(Appearance.accentSoft(this)), shape, null));
+    b.setTextColor(inkColor);
+    b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    b.setTextSize(12);
+    b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+    b.setPadding(dp(10), dp(4), dp(12), dp(4));
+    b.setMinHeight(dp(34));
+    b.setMinWidth(0);
+    b.setMinimumWidth(0);
+    b.setStateListAnimator(null);
+    if (iconRes != 0) {
+      Drawable icon = getDrawable(iconRes);
+      if (icon != null) {
+        icon = icon.mutate();
+        icon.setBounds(0, 0, dp(14), dp(14));
+        icon.setTint(inkColor == Appearance.ink(this) ? Appearance.accent(this) : inkColor);
+        b.setCompoundDrawablesRelative(icon, null, null, null);
+        b.setCompoundDrawablePadding(dp(6));
+      }
+    }
+    return b;
+  }
+
+  private Button pickerItemButton(
+      Context themed, String text, int fill, int stroke, int textColor, int iconRes) {
+    Button b = new Button(themed);
+    b.setText(text);
+    b.setAllCaps(false);
+    b.setSingleLine(true);
+    b.setEllipsize(TextUtils.TruncateAt.END);
+    GradientDrawable shape = cardDrawable(fill, stroke, 13);
+    b.setBackground(
+        new RippleDrawable(ColorStateList.valueOf(Appearance.accentSoft(this)), shape, null));
+    b.setTextColor(textColor);
+    b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    b.setTextSize(13);
+    b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+    b.setPadding(dp(12), dp(6), dp(12), dp(6));
+    b.setMinHeight(dp(40));
+    b.setStateListAnimator(null);
+    if (iconRes != 0) {
+      Drawable icon = getDrawable(iconRes);
+      if (icon != null) {
+        icon = icon.mutate();
+        icon.setBounds(0, 0, dp(16), dp(16));
+        icon.setTint(textColor);
+        b.setCompoundDrawablesRelative(icon, null, null, null);
+        b.setCompoundDrawablePadding(dp(8));
+      }
+    }
+    return b;
+  }
+
+  private GradientDrawable cardDrawable(int fill, int stroke, int radiusDp) {
+    GradientDrawable d = new GradientDrawable();
+    d.setColor(fill);
+    d.setCornerRadius(dp(radiusDp));
+    d.setStroke(Math.max(1, dp(1)), stroke);
+    return d;
+  }
+
+  private void styleHorizontalProgress(ProgressBar bar) {
+    GradientDrawable track = new GradientDrawable();
+    track.setColor(Appearance.withAlpha(Appearance.ink(this), 26));
+    track.setCornerRadius(dp(3));
+
+    GradientDrawable fill = new GradientDrawable();
+    fill.setColor(Appearance.accent(this));
+    fill.setCornerRadius(dp(3));
+    android.graphics.drawable.ClipDrawable clip =
+        new android.graphics.drawable.ClipDrawable(
+            fill, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+
+    LayerDrawable layers = new LayerDrawable(new Drawable[] {track, clip});
+    layers.setId(0, android.R.id.background);
+    layers.setId(1, android.R.id.progress);
+    bar.setProgressDrawable(layers);
+  }
+
+  private void haptic(View v) {
+    if (v != null) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+  }
+
+  private void openSetup() {
+    startActivity(new Intent(this, Setup.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
   }
 
   private int dp(int n) {
@@ -212,8 +452,11 @@ public final class VoiceKeyboard extends InputMethodService {
     super.onStartInputView(field, restarting);
     currentPackage = field != null ? field.packageName : currentPackage;
     if (message != null
-        && (drawnDark != Appearance.dark(this) || drawnAccent != Appearance.accent(this)))
+        && (drawnDark != Appearance.dark(this)
+            || drawnAccent != Appearance.accent(this)
+            || drawnDynamic != Appearance.dynamic(this))) {
       setInputView(onCreateInputView());
+    }
     if (editor == null) editor = new Object();
     draw();
   }
@@ -247,7 +490,8 @@ public final class VoiceKeyboard extends InputMethodService {
 
   Object target() {
     return !protectedField && isInputViewShown() && getCurrentInputConnection() != null
-        ? editor : null;
+        ? editor
+        : null;
   }
 
   void draw() {
@@ -255,33 +499,114 @@ public final class VoiceKeyboard extends InputMethodService {
     DictationService service = DictationService.active;
     State state = service == null ? State.READY : service.state;
     String notice = service == null ? DictationService.notice : service.status;
-    message.setText(protectedField && state == State.READY ? "Dictation unavailable in this field" : notice);
+
     boolean recording = state == State.RECORDING;
+    boolean processing = state == State.PROCESSING || state == State.STOPPING;
+    boolean retrying = state == State.RETRY;
     boolean picking = state == State.PICK_CHAT;
-    int red = drawnDark ? 0xffffa9a4 : 0xffa72630;
-    message.setTextColor(recording ? red : Appearance.ink(this));
-    timer.setTextColor(red);
+    boolean ready = state == State.READY;
+
+    int accent = Appearance.accent(this);
+    int danger = Appearance.danger(this);
+    int warning = Appearance.warning(this);
+    int ink = Appearance.ink(this);
+
+    message.setText(
+        protectedField && ready ? "Dictation unavailable in this field" : notice);
+    message.setTextColor(recording ? danger : (retrying ? warning : ink));
+
+    // Status card colors & icon
+    if (recording) {
+      statusCardBg.setColor(Appearance.dangerSoft(this));
+      statusCardBg.setStroke(dp(1), Appearance.withAlpha(danger, 110));
+      statusIcon.setImageResource(R.drawable.ic_mic);
+      statusIcon.setColorFilter(danger);
+    } else if (retrying) {
+      statusCardBg.setColor(Appearance.warningSoft(this));
+      statusCardBg.setStroke(dp(1), Appearance.withAlpha(warning, 110));
+      statusIcon.setImageResource(R.drawable.ic_warning);
+      statusIcon.setColorFilter(warning);
+    } else if (picking) {
+      statusCardBg.setColor(Appearance.accentSoft(this));
+      statusCardBg.setStroke(dp(1), Appearance.withAlpha(accent, 96));
+      statusIcon.setImageResource(R.drawable.ic_t3);
+      statusIcon.setColorFilter(accent);
+    } else if (processing) {
+      statusCardBg.setColor(Appearance.surfaceAlt(this));
+      statusCardBg.setStroke(dp(1), Appearance.withAlpha(accent, 96));
+      statusIcon.setImageResource(R.drawable.soundmark);
+      statusIcon.setColorFilter(accent);
+    } else {
+      statusCardBg.setColor(Appearance.surfaceAlt(this));
+      statusCardBg.setStroke(dp(1), Appearance.border(this));
+      statusIcon.setImageResource(protectedField ? R.drawable.ic_warning : R.drawable.soundmark);
+      statusIcon.setColorFilter(protectedField ? Appearance.inkMuted(this) : accent);
+    }
+
+    timer.setTextColor(danger);
     timer.setVisibility(recording ? View.VISIBLE : View.GONE);
     if (recording) {
       timer.setBase(service.recordingStart);
       timer.start();
-    } else timer.stop();
+    } else {
+      timer.stop();
+    }
 
-    boolean t3Connected = new Credentials(this).t3Configured();
-    if (t3Chip != null) {
-      t3Chip.setVisibility(t3Connected && state == State.READY ? View.VISIBLE : View.GONE);
-      if (t3Connected && state == State.READY) {
-        T3Route route = T3Route.load(this);
-        String target = new T3Config(this).targetSummary();
-        t3Chip.setText(
-            isT3FocusedEditor()
-                ? "T3 focused · Direct insert"
-                : "T3: " + route.shortLabel + " · " + target);
+    if (waveform != null) {
+      if (recording) {
+        waveform.setVisibility(View.VISIBLE);
+        waveform.setMode(WaveformView.Mode.RECORDING);
+      } else if (processing) {
+        waveform.setVisibility(View.VISIBLE);
+        waveform.setMode(WaveformView.Mode.PROCESSING);
+      } else {
+        waveform.setMode(WaveformView.Mode.IDLE);
+        waveform.setVisibility(View.GONE);
       }
     }
 
-    if (pickerScroll != null) {
-      pickerScroll.setVisibility(picking ? View.VISIBLE : View.GONE);
+    if (pickerProgress != null) {
+      boolean showCountdown = picking && service != null && !service.pickerTimerDisarmed;
+      pickerProgress.setVisibility(showCountdown ? View.VISIBLE : View.GONE);
+      if (showCountdown) {
+        int total = Math.max(1, new T3Config(this).pickerTimeoutSeconds());
+        pickerProgress.setMax(total);
+        pickerProgress.setProgress(Math.max(0, Math.min(total, service.pickerSecondsRemaining)));
+      }
+    }
+
+    // Quick-control pills (only shown in READY state for clean single-focus states during capture)
+    boolean t3Connected = new Credentials(this).t3Configured();
+    if (quickStrip != null) {
+      quickStrip.setVisibility(ready ? View.VISIBLE : View.GONE);
+      if (ready) {
+        TranscriptionMode mode = TranscriptionMode.load(this);
+        modeChip.setText("Engine: " + mode.shortLabel);
+        if (t3Connected) {
+          t3Chip.setVisibility(View.VISIBLE);
+          T3Route route = T3Route.load(this);
+          String target = new T3Config(this).targetSummary();
+          t3Chip.setText(
+              isT3FocusedEditor()
+                  ? "T3 focused · Direct insert"
+                  : "T3: " + route.shortLabel + " · " + target);
+        } else {
+          t3Chip.setVisibility(View.GONE);
+        }
+        int pendingCount =
+            AudioStore.fromContext(this).countWaitingRetry()
+                + T3Outbox.fromContext(this).count();
+        if (pendingCount > 0) {
+          issueChip.setVisibility(View.VISIBLE);
+          issueChip.setText(pendingCount + " pending");
+        } else {
+          issueChip.setVisibility(View.GONE);
+        }
+      }
+    }
+
+    if (pickerContainer != null) {
+      pickerContainer.setVisibility(picking ? View.VISIBLE : View.GONE);
       if (picking && service != null) {
         int ticket = System.identityHashCode(service.pickerThreads);
         if (drawnPickerTicket != ticket) {
@@ -295,58 +620,103 @@ public final class VoiceKeyboard extends InputMethodService {
 
     action.setVisibility(picking ? View.GONE : View.VISIBLE);
     action.setKeepScreenOn(recording);
-    action.setBackgroundTintList(
-        android.content.res.ColorStateList.valueOf(recording ? red : Appearance.accent(this)));
+    int buttonColor = recording ? danger : (retrying ? warning : accent);
+    actionShape.setColor(buttonColor);
+    action.setBackgroundTintList(ColorStateList.valueOf(buttonColor));
     action.setText(
-        state == State.RECORDING
+        recording
             ? "■  Stop and transcribe"
-            : state == State.RETRY
+            : retrying
                 ? "Retry transcription"
                 : state == State.REVIEW
                     ? service.reviewAction()
                     : state == State.PROCESSING
                         ? "Processing…"
                         : state == State.STOPPING ? "Stopping…" : "🎙 Record");
-    action.setEnabled(
+    boolean actionEnabled =
         !DictationService.starting
-            && (!protectedField || state != State.READY)
+            && (!protectedField || !ready)
             && state != State.STOPPING
-            && state != State.PROCESSING);
-    cancel.setEnabled(state != State.READY);
-    cancel.setAlpha(cancel.isEnabled() ? 1f : 0.45f);
-    action.setAlpha(action.isEnabled() ? 1f : 0.60f);
+            && state != State.PROCESSING;
+    action.setEnabled(actionEnabled);
+    action.setAlpha(actionEnabled ? 1f : 0.56f);
+    action.setElevation(actionEnabled ? dp(2) : 0);
+
+    cancel.setEnabled(!ready);
+    cancel.setAlpha(cancel.isEnabled() ? 1f : 0.42f);
   }
 
   private void rebuildPicker(DictationService service) {
     pickerList.removeAllViews();
-    android.content.Context themed = pickerList.getContext();
-    addPickerOption(themed, "+ New Kotodama chat (default)", () -> service.selectPickerChoice("new", null));
+    Context themed = pickerList.getContext();
+    int accent = Appearance.accent(this);
+    int warning = Appearance.warning(this);
+
+    addPickerOption(
+        themed,
+        "+ New Kotodama chat (default)",
+        Appearance.accentSoft(this),
+        Appearance.withAlpha(accent, 96),
+        accent,
+        R.drawable.ic_t3,
+        () -> service.selectPickerChoice("new", null));
+
     String pinnedId = service.pickerPinnedId;
     if (pinnedId != null && !pinnedId.isEmpty()) {
       String label =
           "★ " + (service.pickerPinnedTitle.isEmpty() ? "Pinned chat" : service.pickerPinnedTitle);
-      addPickerOption(themed, label, () -> service.selectPickerChoice("active", pinnedId));
+      addPickerOption(
+          themed,
+          label,
+          Appearance.warningSoft(this),
+          Appearance.withAlpha(warning, 96),
+          Appearance.ink(this),
+          0,
+          () -> service.selectPickerChoice("active", pinnedId));
     }
+
     int shown = 0;
     for (T3Client.ThreadInfo thread : service.pickerThreads) {
       if (thread.id.equals(pinnedId)) continue;
       if (shown >= 10) break;
-      addPickerOption(themed, "• " + thread.title, () -> service.selectPickerChoice("active", thread.id));
+      addPickerOption(
+          themed,
+          "• " + thread.title,
+          Appearance.surfaceAlt(this),
+          Appearance.border(this),
+          Appearance.ink(this),
+          0,
+          () -> service.selectPickerChoice("active", thread.id));
       shown++;
     }
+
     addPickerOption(
-        themed, "✗ Clipboard / field only (skip T3)", () -> service.selectPickerChoice("skip", null));
+        themed,
+        "✗ Clipboard / field only (skip T3)",
+        Appearance.surface(this),
+        Appearance.border(this),
+        Appearance.inkMuted(this),
+        0,
+        () -> service.selectPickerChoice("skip", null));
   }
 
-  private void addPickerOption(android.content.Context themed, String label, Runnable onTap) {
-    Button option = pillButton(themed, label);
+  private void addPickerOption(
+      Context themed,
+      String label,
+      int fill,
+      int stroke,
+      int textColor,
+      int iconRes,
+      Runnable onTap) {
+    Button option = pickerItemButton(themed, label, fill, stroke, textColor, iconRes);
     option.setOnClickListener(
         v -> {
+          haptic(v);
           if (DictationService.active != null) DictationService.active.disarmPickerTimer();
           onTap.run();
         });
     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-    params.bottomMargin = dp(5);
+    params.bottomMargin = dp(6);
     pickerList.addView(option, params);
   }
 

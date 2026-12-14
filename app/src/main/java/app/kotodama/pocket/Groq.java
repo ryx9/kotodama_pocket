@@ -106,35 +106,288 @@ final class Groq {
           + "WRONG: padding it out, or asking what they meant. Short and unfinished is fine;"
           + " return it as it is.";
 
+  static final class ErrorInfo {
+    final String title;
+    final String detail;
+    final boolean retryable;
+    final int httpStatus;
+    final String groqMessage;
+    final Double retryAfterSeconds;
+
+    ErrorInfo(
+        String title,
+        String detail,
+        boolean retryable,
+        int httpStatus,
+        String groqMessage,
+        Double retryAfterSeconds) {
+      this.title = title;
+      this.detail = detail;
+      this.retryable = retryable;
+      this.httpStatus = httpStatus;
+      this.groqMessage = groqMessage;
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+  }
+
   static final class Failure extends IOException {
     private static final long serialVersionUID = 1L;
+    final int httpStatus;
+    final boolean retryable;
+    final String title;
+    final String groqMessage;
+    final Double retryAfterSeconds;
 
     Failure(String message) {
+      this(message, 0, false, "Error", null, null);
+    }
+
+    Failure(
+        String message,
+        int httpStatus,
+        boolean retryable,
+        String title,
+        String groqMessage,
+        Double retryAfterSeconds) {
       super(message);
+      this.httpStatus = httpStatus;
+      this.retryable = retryable;
+      this.title = title;
+      this.groqMessage = groqMessage;
+      this.retryAfterSeconds = retryAfterSeconds;
     }
   }
 
   static Failure status(int code) {
+    return status(code, null, null);
+  }
+
+  static Failure status(int code, String groqMessage, Double retryAfterSeconds) {
     switch (code) {
+      case 400:
+        return new Failure(
+            groqMessage != null && !groqMessage.isEmpty()
+                ? groqMessage
+                : "Rejected by Groq.",
+            400,
+            false,
+            "Rejected by Groq",
+            groqMessage,
+            retryAfterSeconds);
       case 401:
+        return new Failure(
+            "Check the Groq key and model access in setup.",
+            401,
+            false,
+            "Bad API key",
+            groqMessage,
+            retryAfterSeconds);
       case 403:
-        return new Failure("Check the Groq key and model access in setup.");
+        return new Failure(
+            "Check the Groq key and model access in setup. Your key cannot use this model.",
+            403,
+            false,
+            "Access denied",
+            groqMessage,
+            retryAfterSeconds);
+      case 404:
+        return new Failure(
+            "Model not found. Check speech and cleanup model IDs in setup.",
+            404,
+            false,
+            "Model not found",
+            groqMessage,
+            retryAfterSeconds);
       case 413:
-        return new Failure("Clip too large. Try a shorter recording.");
+        return new Failure(
+            "Clip too large. Try a shorter recording.",
+            413,
+            false,
+            "Clip too large",
+            groqMessage,
+            retryAfterSeconds);
       case 429:
-        return new Failure("Groq limit reached. Wait before retrying.");
+        return new Failure(
+            "Groq limit reached. Wait before retrying.",
+            429,
+            true,
+            "Rate limited",
+            groqMessage,
+            retryAfterSeconds);
       default:
-        return new Failure("Groq returned HTTP " + code + ".");
+        boolean serverError = code >= 500 && code < 600;
+        return new Failure(
+            "Groq returned HTTP " + code + ".",
+            code,
+            serverError,
+            serverError ? "Groq server error" : "Groq HTTP " + code,
+            groqMessage,
+            retryAfterSeconds);
     }
   }
 
-  private static JSONObject request(String path, String key, String type, byte[] body)
+  static ErrorInfo describeError(Throwable error) {
+    if (error instanceof Failure) {
+      Failure f = (Failure) error;
+      return new ErrorInfo(
+          f.title, f.getMessage(), f.retryable, f.httpStatus, f.groqMessage, f.retryAfterSeconds);
+    }
+    if (error instanceof java.net.SocketTimeoutException) {
+      return new ErrorInfo(
+          "Network error", "Groq unreachable or timed out.", true, 0, null, null);
+    }
+    if (error instanceof IOException) {
+      return new ErrorInfo(
+          "Network error",
+          "Connection failed. Check internet access and try again.",
+          true,
+          0,
+          null,
+          null);
+    }
+    String msg = error.getMessage();
+    return new ErrorInfo(
+        "Failed: " + error.getClass().getSimpleName(),
+        msg == null || msg.trim().isEmpty() ? "Unknown error." : msg,
+        true,
+        0,
+        null,
+        null);
+  }
+
+  static String extractGroqMessage(String body) {
+    if (body == null || body.trim().isEmpty()) return null;
+    try {
+      JSONObject json = new JSONObject(body);
+      Object error = json.opt("error");
+      if (error instanceof JSONObject) {
+        JSONObject obj = (JSONObject) error;
+        String msg = obj.optString("message", "").trim();
+        if (!msg.isEmpty()) return msg;
+        String code = obj.optString("code", "").trim();
+        if (!code.isEmpty()) return code;
+      } else if (error instanceof String) {
+        String s = ((String) error).trim();
+        if (!s.isEmpty()) return s;
+      }
+    } catch (Exception ignored) {
+    }
+    return null;
+  }
+
+  static boolean isReachable(int timeoutMs) {
+    try (Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress("api.groq.com", 443), timeoutMs);
+      return true;
+    } catch (IOException ignored) {
+      return false;
+    }
+  }
+
+  interface Call<T> {
+    T run() throws Exception;
+  }
+
+  interface Delay {
+    void sleepMs(long ms) throws InterruptedException;
+  }
+
+  static <T> T withRetries(
+      Call<T> call,
+      String phase,
+      GroqRateLimiter limiter,
+      FailureLog failureLog,
+      Models models,
+      String wavPath,
+      Long wavBytes,
+      Integer wavPeak)
+      throws Exception {
+    return withRetries(
+        call,
+        phase,
+        limiter,
+        failureLog,
+        models,
+        wavPath,
+        wavBytes,
+        wavPeak,
+        Thread::sleep,
+        GroqRateLimiter.RATE_LIMIT_WAIT_MS);
+  }
+
+  static <T> T withRetries(
+      Call<T> call,
+      String phase,
+      GroqRateLimiter limiter,
+      FailureLog failureLog,
+      Models models,
+      String wavPath,
+      Long wavBytes,
+      Integer wavPeak,
+      Delay delay,
+      long defaultRateLimitWaitMs)
+      throws Exception {
+    int attempt = 0;
+    int rateWaits = 0;
+    while (true) {
+      attempt++;
+      if (limiter != null) {
+        long cooldown = limiter.cooldownRemainingMs();
+        if (cooldown > 0) delay.sleepMs(cooldown);
+      }
+      try {
+        return call.run();
+      } catch (InterruptedException interrupted) {
+        throw interrupted;
+      } catch (Exception exc) {
+        ErrorInfo info = describeError(exc);
+        if (failureLog != null) {
+          failureLog.record(
+              phase,
+              exc,
+              attempt,
+              models,
+              "dictate",
+              wavPath,
+              wavBytes,
+              wavPeak,
+              limiter == null ? null : limiter.readRateState());
+        }
+        if (info.httpStatus == 429) {
+          rateWaits++;
+          if (rateWaits > GroqRateLimiter.RATE_LIMIT_ATTEMPTS) throw exc;
+          long retryAfterMs =
+              info.retryAfterSeconds == null
+                  ? 0L
+                  : Math.round(info.retryAfterSeconds * 1000.0);
+          long waitMs = Math.max(defaultRateLimitWaitMs, retryAfterMs);
+          if (limiter != null) limiter.setCooldownMs(waitMs, "429 on " + phase);
+          delay.sleepMs(waitMs);
+          if (limiter != null) limiter.clearCooldown();
+          attempt--;
+          continue;
+        }
+        if (!info.retryable || attempt >= GroqRateLimiter.MAX_ATTEMPTS) throw exc;
+        long waitMs;
+        if (info.retryAfterSeconds != null && info.retryAfterSeconds > 0) {
+          waitMs = Math.round(info.retryAfterSeconds * 1000.0);
+        } else {
+          waitMs = Math.min(1L << attempt, 30L) * 1000L;
+        }
+        waitMs = Math.min(Math.max(waitMs, 1000L), 60_000L);
+        delay.sleepMs(waitMs);
+      }
+    }
+  }
+
+  private static JSONObject request(
+      String path, String key, String type, byte[] body, GroqRateLimiter limiter, String endpoint)
       throws Exception {
     HttpURLConnection connection = (HttpURLConnection) new URL(BASE + path).openConnection();
     try {
       connection.setInstanceFollowRedirects(false);
       connection.setConnectTimeout(12000);
-      connection.setReadTimeout(45000);
+      connection.setReadTimeout(25000);
       connection.setRequestProperty("Authorization", "Bearer " + key);
       if (body != null) {
         connection.setRequestMethod("POST");
@@ -146,25 +399,42 @@ final class Groq {
         }
       }
       int code = connection.getResponseCode();
-      if (code < 200 || code >= 300) throw status(code);
-      try (BufferedReader in =
-          new BufferedReader(
-              new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
-        StringBuilder result = new StringBuilder();
-        String line;
-        while ((line = in.readLine()) != null) result.append(line);
-        return new JSONObject(result.toString());
+      if (limiter != null && endpoint != null) {
+        limiter.noteHeaders(connection.getHeaderFields(), endpoint);
       }
+      if (code < 200 || code >= 300) {
+        String errBody = readStream(connection.getErrorStream());
+        throw status(
+            code,
+            extractGroqMessage(errBody),
+            GroqRateLimiter.retryAfterSeconds(connection.getHeaderFields()));
+      }
+      return new JSONObject(readStream(connection.getInputStream()));
     } finally {
       connection.disconnect();
     }
   }
 
+  private static String readStream(InputStream stream) throws IOException {
+    if (stream == null) return "";
+    try (BufferedReader in = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+      StringBuilder result = new StringBuilder();
+      String line;
+      while ((line = in.readLine()) != null) result.append(line);
+      return result.toString();
+    }
+  }
+
   static void check(String key) throws Exception {
-    request("models", key, null, null);
+    request("models", key, null, null, null, null);
   }
 
   static String transcribe(String key, byte[] wav, String model) throws Exception {
+    return transcribe(key, wav, model, null);
+  }
+
+  static String transcribe(String key, byte[] wav, String model, GroqRateLimiter limiter)
+      throws Exception {
     String boundary = UUID.randomUUID().toString();
     ByteArrayOutputStream body = new ByteArrayOutputStream();
     String prefix =
@@ -184,12 +454,19 @@ final class Groq {
             "audio/transcriptions",
             key,
             "multipart/form-data; boundary=" + boundary,
-            body.toByteArray())
+            body.toByteArray(),
+            limiter,
+            "transcriptions")
         .getString("text")
         .trim();
   }
 
   static String clean(String key, String raw, String model) throws Exception {
+    return clean(key, raw, model, null);
+  }
+
+  static String clean(String key, String raw, String model, GroqRateLimiter limiter)
+      throws Exception {
     JSONArray messages =
         new JSONArray()
             .put(new JSONObject().put("role", "system").put("content", PROMPT))
@@ -204,18 +481,18 @@ final class Groq {
                 "chat/completions",
                 key,
                 "application/json",
-                body.toString().getBytes(StandardCharsets.UTF_8))
+                body.toString().getBytes(StandardCharsets.UTF_8),
+                limiter,
+                "chat.completions")
             .getJSONArray("choices")
             .getJSONObject(0)
             .getJSONObject("message");
     if (message.isNull("content")) return "";
-    String result = message.getString("content").trim();
-    return result;
+    return message.getString("content").trim();
   }
 
   static String explain(Exception error) {
-    return error instanceof Failure
-        ? error.getMessage()
-        : "Connection failed. Check internet access and try again.";
+    if (error instanceof Failure) return error.getMessage();
+    return describeError(error).detail;
   }
 }

@@ -23,13 +23,34 @@ final class Dictation {
   }
 
   static Provider groq(Models models) {
+    return groq(models, null, null);
+  }
+
+  static Provider groq(Models models, GroqRateLimiter limiter, FailureLog failureLog) {
     return new Provider() {
       public String transcribe(String key, byte[] clip) throws Exception {
-        return Groq.transcribe(key, clip, models.speech);
+        return Groq.withRetries(
+            () -> Groq.transcribe(key, clip, models.speech, limiter),
+            "stt",
+            limiter,
+            failureLog,
+            models,
+            null,
+            clip == null ? null : (long) clip.length,
+            null);
       }
 
       public String clean(String key, String raw) throws Exception {
-        return Groq.clean(key, raw, models.cleanup);
+        if (limiter != null) limiter.pace();
+        return Groq.withRetries(
+            () -> Groq.clean(key, raw, models.cleanup, limiter),
+            "cleanup",
+            limiter,
+            failureLog,
+            models,
+            null,
+            null,
+            null);
       }
     };
   }

@@ -202,9 +202,13 @@ public final class DictationService extends Service {
                 } catch (Exception e) {
                   throw new Groq.Failure("Open Setup and save your Groq key again.");
                 }
+                java.io.File stateDir = new java.io.File(getFilesDir(), "state");
                 Dictation.Result result =
                     audio.process(
-                        Dictation.groq(Models.load(this)),
+                        Dictation.groq(
+                            Models.load(this),
+                            new GroqRateLimiter(stateDir),
+                            new FailureLog(stateDir)),
                         key,
                         () -> {
                           if (ticket != session) return false;

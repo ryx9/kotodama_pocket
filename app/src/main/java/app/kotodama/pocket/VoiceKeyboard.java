@@ -220,8 +220,15 @@ public final class VoiceKeyboard extends InputMethodService {
       return;
     }
     if (target() == null || DictationService.starting) return;
-    if (!new Credentials(this).configured()) {
+    TranscriptionMode mode = TranscriptionMode.load(this);
+    boolean hasKey = new Credentials(this).configured();
+    if (mode == TranscriptionMode.GROQ && !hasKey) {
       DictationService.showNotice("Open Setup to connect your Groq account.");
+      return;
+    }
+    if (mode != TranscriptionMode.GROQ && !hasKey && !LocalSpeech.isAvailable(this)) {
+      DictationService.showNotice(
+          "Connect Groq in Setup or enable Android speech recognition.");
       return;
     }
     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)

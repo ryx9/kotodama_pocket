@@ -30,6 +30,19 @@ final class Recording implements AutoCloseable {
   // Only one provider worker advances the cursor. Failed parts remain available for retry.
   Dictation.Result process(Dictation.Provider provider, String key, Dictation.Progress progress)
       throws Exception {
+    return process(
+        TranscriptionMode.GROQ, provider, null, key, () -> true, null, progress);
+  }
+
+  Dictation.Result process(
+      TranscriptionMode mode,
+      Dictation.Provider groq,
+      Dictation.Provider local,
+      String key,
+      Dictation.Reachability reachability,
+      FailureLog log,
+      Dictation.Progress progress)
+      throws Exception {
     long size = length();
     while (position < size) {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -53,13 +66,10 @@ final class Recording implements AutoCloseable {
           }
         }
       }
+      byte[] wav =
+          Capture.wave(consumed == part.length ? part : java.util.Arrays.copyOf(part, consumed));
       Dictation.Result result =
-          Dictation.run(
-              provider,
-              key,
-              Capture.wave(
-                  consumed == part.length ? part : java.util.Arrays.copyOf(part, consumed)),
-              progress);
+          Dictation.runWithMode(mode, groq, local, key, wav, reachability, log, progress);
       if (!result.text.isEmpty()) {
         if (transcript.length() > 0) transcript.append(' ');
         transcript.append(result.text);

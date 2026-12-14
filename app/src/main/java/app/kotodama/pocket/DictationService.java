@@ -26,6 +26,7 @@ public final class DictationService extends Service {
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   State state = State.READY;
   private Capture capture;
+  private LocalSpeech.LiveSession liveSpeech;
   private Recording clip;
   private Output destination = Output.INSERT;
   private boolean alreadyInserted;
@@ -126,9 +127,11 @@ public final class DictationService extends Service {
     if (request != null) request.cancel(true);
     request = null;
     if (capture != null) capture.stop();
+    if (liveSpeech != null) liveSpeech.cancel();
     if (clip != null) clip.close();
     clip = null;
     capture = null;
+    liveSpeech = null;
     pending = null;
   }
 
@@ -148,7 +151,8 @@ public final class DictationService extends Service {
     switch (state) {
       case RECORDING:
         update(State.STOPPING, "Finishing recording…");
-        capture.stop();
+        if (liveSpeech != null) liveSpeech.stop();
+        else if (capture != null) capture.stop();
         break;
       case RETRY:
         transcribe(clip);
@@ -166,8 +170,32 @@ public final class DictationService extends Service {
     alreadyInserted = false;
     selectionMoved = false;
     int ticket = ++session;
-    capture = new Capture();
     recordingStart = SystemClock.elapsedRealtime();
+
+    TranscriptionMode mode = TranscriptionMode.load(this);
+    boolean hasKey = new Credentials(this).configured();
+    if (mode == TranscriptionMode.LOCAL || (mode == TranscriptionMode.AUTO && !hasKey)) {
+      liveSpeech = new LocalSpeech.LiveSession();
+      update(
+          State.RECORDING,
+          mode == TranscriptionMode.LOCAL ? "●  Recording (local)" : "●  Recording");
+      liveSpeech.start(
+          this,
+          (text, error) ->
+              ui.post(
+                  () -> {
+                    if (ticket != session) return;
+                    liveSpeech = null;
+                    if (error != null) {
+                      reset(error);
+                      return;
+                    }
+                    finishTranscript(new Dictation.Result(text == null ? "" : text, false, true));
+                  }));
+      return;
+    }
+
+    capture = new Capture();
     update(State.RECORDING, "●  Recording");
     capture.start(
         getCacheDir(),
@@ -190,26 +218,58 @@ public final class DictationService extends Service {
   void transcribe(Recording audio) {
     int ticket = session;
     clip = audio;
-    update(State.PROCESSING, "Transcribing…");
+    TranscriptionMode mode = TranscriptionMode.load(this);
+    update(
+        State.PROCESSING,
+        mode == TranscriptionMode.LOCAL ? "Transcribing locally…" : "Transcribing…");
     request =
         worker.submit(
             () -> {
               try {
                 if (ticket != session) return;
-                String key;
-                try {
-                  key = new Credentials(this).read();
-                } catch (Exception e) {
-                  throw new Groq.Failure("Open Setup and save your Groq key again.");
+                String key = "";
+                if (mode != TranscriptionMode.LOCAL) {
+                  try {
+                    Credentials creds = new Credentials(this);
+                    if (creds.configured()) key = creds.read();
+                    else if (mode == TranscriptionMode.GROQ) {
+                      throw new Groq.Failure("Open Setup and save your Groq key.");
+                    }
+                  } catch (Groq.Failure f) {
+                    throw f;
+                  } catch (Exception e) {
+                    if (mode == TranscriptionMode.GROQ) {
+                      throw new Groq.Failure("Open Setup and save your Groq key again.");
+                    }
+                  }
                 }
                 java.io.File stateDir = new java.io.File(getFilesDir(), "state");
+                FailureLog failureLog = new FailureLog(stateDir);
+                GroqRateLimiter limiter = new GroqRateLimiter(stateDir);
+                Dictation.Provider localProvider =
+                    new Dictation.Provider() {
+                      public String transcribe(String ignoredKey, byte[] wav) throws Exception {
+                        ui.post(
+                            () -> {
+                              if (ticket == session) {
+                                update(State.PROCESSING, "Using local speech…");
+                              }
+                            });
+                        return LocalSpeech.transcribeWav(DictationService.this, wav);
+                      }
+
+                      public String clean(String ignoredKey, String raw) {
+                        return raw;
+                      }
+                    };
                 Dictation.Result result =
                     audio.process(
-                        Dictation.groq(
-                            Models.load(this),
-                            new GroqRateLimiter(stateDir),
-                            new FailureLog(stateDir)),
+                        mode,
+                        Dictation.groq(Models.load(this), limiter, failureLog),
+                        localProvider,
                         key,
+                        () -> Groq.isReachable(1500),
+                        failureLog,
                         () -> {
                           if (ticket != session) return false;
                           ui.post(

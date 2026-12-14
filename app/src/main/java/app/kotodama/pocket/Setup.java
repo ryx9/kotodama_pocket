@@ -182,6 +182,26 @@ public final class Setup extends Activity {
                       })
                   .create());
         });
+    Button transcriptionMode =
+        button("Transcription mode · " + TranscriptionMode.load(this).label, () -> {});
+    transcriptionMode.setOnClickListener(
+        v -> {
+          TranscriptionMode[] modes = TranscriptionMode.values();
+          String[] labels = new String[modes.length];
+          for (int i = 0; i < modes.length; i++) labels[i] = modes[i].label;
+          showDialog(
+              new android.app.AlertDialog.Builder(this)
+                  .setTitle("Transcription mode")
+                  .setSingleChoiceItems(
+                      labels,
+                      TranscriptionMode.load(this).ordinal(),
+                      (dialog, index) -> {
+                        modes[index].save(this);
+                        transcriptionMode.setText("Transcription mode · " + modes[index].label);
+                        dialog.dismiss();
+                      })
+                  .create());
+        });
     label("Connect Groq", 22);
     label(
         "Your recording goes to Groq for transcription. Groq also cleans up the wording. Usage"

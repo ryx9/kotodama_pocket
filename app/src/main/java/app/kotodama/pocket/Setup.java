@@ -60,6 +60,7 @@ public final class Setup extends Activity {
   private Button micBtn, imeBtn, notifBtn, save, groqForgetBtn;
   private Button t3Save, t3EditBtn, t3Disconnect;
   private TextView t3ProjectValue, t3ChatValue, t3ModelValue, t3OutboxValue;
+  private Spinner outputSpinner, engineSpinner, routeSpinner;
   private LinearLayout t3FormBox, t3ConnectedBar, t3OutboxRow;
   private TextView speechModelsValue, retryFailedValue, clearArchiveValue;
   private LinearLayout retryFailedRow;
@@ -366,7 +367,7 @@ public final class Setup extends Activity {
     };
   }
 
-  private void dropdownRow(
+  private Spinner dropdownRow(
       LinearLayout group,
       String label,
       String[] items,
@@ -388,6 +389,7 @@ public final class Setup extends Activity {
 
     int safeIndex = Math.max(0, Math.min(items.length - 1, selectedIndex));
     int[] current = {safeIndex};
+    spinner.setTag(current);
     spinner.setSelection(safeIndex, false);
     spinner.setOnItemSelectedListener(
         new AdapterView.OnItemSelectedListener() {
@@ -414,6 +416,18 @@ public final class Setup extends Activity {
           v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
           spinner.performClick();
         });
+    return spinner;
+  }
+
+  private static void syncDropdown(Spinner spinner, int index) {
+    if (spinner == null || spinner.getAdapter() == null) return;
+    int safe = Math.max(0, Math.min(spinner.getAdapter().getCount() - 1, index));
+    if (spinner.getTag() instanceof int[]) {
+      ((int[]) spinner.getTag())[0] = safe;
+    }
+    if (spinner.getSelectedItemPosition() != safe) {
+      spinner.setSelection(safe, false);
+    }
   }
 
   private TextView actionRow(
@@ -711,25 +725,27 @@ public final class Setup extends Activity {
     Output[] outputs = Output.values();
     String[] outLabels = new String[outputs.length];
     for (int i = 0; i < outputs.length; i++) outLabels[i] = outputs[i].shortLabel;
-    dropdownRow(
-        quickGroup,
-        "Output",
-        outLabels,
-        Output.load(this).ordinal(),
-        pos -> outputs[pos].save(this));
+    outputSpinner =
+        dropdownRow(
+            quickGroup,
+            "Output",
+            outLabels,
+            Output.load(this).ordinal(),
+            pos -> outputs[pos].save(this));
 
     TranscriptionMode[] txModes = TranscriptionMode.values();
     String[] txLabels = new String[txModes.length];
     for (int i = 0; i < txModes.length; i++) txLabels[i] = txModes[i].shortLabel;
-    dropdownRow(
-        quickGroup,
-        "Engine",
-        txLabels,
-        TranscriptionMode.load(this).ordinal(),
-        pos -> {
-          txModes[pos].save(this);
-          refreshStatusUi();
-        });
+    engineSpinner =
+        dropdownRow(
+            quickGroup,
+            "Engine",
+            txLabels,
+            TranscriptionMode.load(this).ordinal(),
+            pos -> {
+              txModes[pos].save(this);
+              refreshStatusUi();
+            });
 
     Button switchIme =
         tonalButton(
@@ -882,12 +898,13 @@ public final class Setup extends Activity {
     T3Route[] routes = T3Route.values();
     String[] routeLabels = new String[routes.length];
     for (int i = 0; i < routes.length; i++) routeLabels[i] = routes[i].shortLabel;
-    dropdownRow(
-        t3Group,
-        "Route",
-        routeLabels,
-        T3Route.load(this).ordinal(),
-        pos -> routes[pos].save(this));
+    routeSpinner =
+        dropdownRow(
+            t3Group,
+            "Route",
+            routeLabels,
+            T3Route.load(this).ordinal(),
+            pos -> routes[pos].save(this));
 
     t3ProjectValue = actionRow(t3Group, "Project", "Latest", true, this::chooseT3Project);
     t3ChatValue = actionRow(t3Group, "Pinned chat", "Auto", true, this::chooseT3Chat);
@@ -1095,6 +1112,9 @@ public final class Setup extends Activity {
     }
 
     if (t3ProjectValue != null) t3ProjectValue.setText(config.targetSummary());
+    syncDropdown(outputSpinner, Output.load(this).ordinal());
+    syncDropdown(engineSpinner, TranscriptionMode.load(this).ordinal());
+    syncDropdown(routeSpinner, T3Route.load(this).ordinal());
     if (t3ChatValue != null) {
       String pinnedTitle = config.pinnedThreadTitle();
       String pinnedId = config.pinnedThreadId();
@@ -1287,6 +1307,10 @@ public final class Setup extends Activity {
                         } else {
                           T3Client.ThreadInfo chosen = threads.get(index - 1);
                           config.setPinnedThread(chosen.id, chosen.title);
+                          T3Route cur = T3Route.load(this);
+                          if (cur == T3Route.NEW_CHAT || cur == T3Route.OFF) {
+                            T3Route.ACTIVE.save(this);
+                          }
                         }
                         refreshT3Ui();
                       });

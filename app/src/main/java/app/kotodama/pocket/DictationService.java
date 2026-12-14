@@ -507,17 +507,6 @@ public final class DictationService extends Service {
                 if (target == null) {
                   throw new T3Client.T3Exception("No T3 projects found.", 0, false);
                 }
-                if (!T3Config.isKotodamaProject(target)) {
-                  // External projects always start a new chat without prompting.
-                  T3Outbox.SendOutcome outcome =
-                      T3Outbox.fromContext(this)
-                          .deliver(client, config, pending, "new", null, target.id, null, true);
-                  ui.post(
-                      () -> {
-                        if (session == ticket) reset(formatOutcomeNotice(outcome));
-                      });
-                  return;
-                }
 
                 java.util.List<T3Client.ThreadInfo> threads = client.listThreads(target.id);
                 String pinnedId = config.pinnedThreadId();
@@ -582,7 +571,7 @@ public final class DictationService extends Service {
     pickerTimerDisarmed = seconds <= 0;
     pickerSecondsRemaining = seconds;
     if (pickerTimerDisarmed) {
-      update(State.PICK_CHAT, "Send to Kotodama T3 chat");
+      update(State.PICK_CHAT, "Send to " + pickerProjectLabel() + " chat");
       return;
     }
     update(State.PICK_CHAT, pickerCountdownLabel(pickerSecondsRemaining));
@@ -610,15 +599,19 @@ public final class DictationService extends Service {
     }
   }
 
-  private static String pickerCountdownLabel(int seconds) {
-    return "Send to T3 · New chat in " + seconds + "s";
+  private String pickerProjectLabel() {
+    return pickerProject != null && !pickerProject.title.isEmpty() ? pickerProject.title : "T3";
+  }
+
+  private String pickerCountdownLabel(int seconds) {
+    return "Send to " + pickerProjectLabel() + " · New chat in " + seconds + "s";
   }
 
   void disarmPickerTimer() {
     if (state != State.PICK_CHAT || pickerTimerDisarmed) return;
     pickerTimerDisarmed = true;
     stopPickerTimer();
-    update(State.PICK_CHAT, "Choose Kotodama T3 chat");
+    update(State.PICK_CHAT, "Choose " + pickerProjectLabel() + " chat");
   }
 
   void selectPickerChoice(String route, String threadId) {
@@ -627,6 +620,20 @@ public final class DictationService extends Service {
     if ("skip".equals(route)) {
       reset(alreadyInserted ? "Inserted locally (skipped T3)." : "Copied to clipboard.");
       return;
+    }
+    if ("active".equals(route) && threadId != null) {
+      String title = "";
+      if (threadId.equals(pickerPinnedId)) {
+        title = pickerPinnedTitle;
+      } else {
+        for (T3Client.ThreadInfo info : pickerThreads) {
+          if (threadId.equals(info.id)) {
+            title = info.title;
+            break;
+          }
+        }
+      }
+      new T3Config(this).setPinnedThread(threadId, title);
     }
     String projectId = pickerProject != null ? pickerProject.id : null;
     sendToT3InBackground(route, projectId, threadId);

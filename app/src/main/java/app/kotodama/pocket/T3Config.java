@@ -162,19 +162,24 @@ final class T3Config {
       useLatestProject();
       return;
     }
+    String prevId = selectedProjectId();
     store.putString(KEY_SELECTED_PROJECT_ID, project.id);
     store.putString(KEY_SELECTED_PROJECT_TITLE, project.title);
     store.putString(KEY_SELECTED_PROJECT_ROOT, project.workspaceRoot);
     rememberProject(project);
-    if (!isKotodamaProject(project)) {
+    if (!project.id.equals(prevId)) {
       clearPinnedThread();
     }
   }
 
   void useLatestProject() {
+    boolean hadSelected = !selectedProjectId().isEmpty();
     store.remove(KEY_SELECTED_PROJECT_ID);
     store.remove(KEY_SELECTED_PROJECT_TITLE);
     store.remove(KEY_SELECTED_PROJECT_ROOT);
+    if (hadSelected) {
+      clearPinnedThread();
+    }
   }
 
   void rememberProject(T3Client.Project project) {
@@ -213,6 +218,13 @@ final class T3Config {
 
   String pinnedThreadTitle() {
     return store.getString(KEY_PINNED_THREAD_TITLE, "");
+  }
+
+  String chatSummary() {
+    String id = pinnedThreadId();
+    if (id.isEmpty()) return "";
+    String title = pinnedThreadTitle();
+    return !title.isEmpty() ? title : id.substring(0, Math.min(8, id.length()));
   }
 
   void setPinnedThread(String threadId, String title) {

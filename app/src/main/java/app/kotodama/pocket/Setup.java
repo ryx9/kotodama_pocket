@@ -1261,24 +1261,23 @@ public final class Setup extends Activity {
             java.util.List<T3Client.Project> projects = client.listProjects();
             T3Client.Project target = config.targetProject(projects);
             if (target == null) throw new T3Client.T3Exception("No T3 projects found.", 0, false);
-            if (!T3Config.isKotodamaProject(target)) {
-              runOnUiThread(
-                  () -> {
-                    if (!isDestroyed()) {
-                      refreshT3Ui();
-                      toast("External project always starts a new chat.");
-                    }
-                  });
-              return;
-            }
             java.util.List<T3Client.ThreadInfo> threads = client.listThreads(target.id);
             runOnUiThread(
                 () -> {
                   if (isDestroyed()) return;
                   refreshT3Ui();
+                  String pinnedId = config.pinnedThreadId();
                   String[] labels = new String[threads.size() + 1];
                   labels[0] = "+ Auto / fresh chat";
-                  for (int i = 0; i < threads.size(); i++) labels[i + 1] = threads.get(i).title;
+                  for (int i = 0; i < threads.size(); i++) {
+                    T3Client.ThreadInfo t = threads.get(i);
+                    String prefix = t.id.equals(pinnedId) ? "★ " : "";
+                    String suffix =
+                        "running".equalsIgnoreCase(t.status) || "waiting".equalsIgnoreCase(t.status)
+                            ? " · " + t.status
+                            : "";
+                    labels[i + 1] = prefix + t.title + suffix;
+                  }
                   showAnchoredDropdown(
                       anchor,
                       labels,

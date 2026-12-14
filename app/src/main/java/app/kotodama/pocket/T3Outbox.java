@@ -127,20 +127,17 @@ final class T3Outbox {
         throw new T3Client.T3Exception("Could not resolve a T3 project.", 0, false);
       }
 
-      boolean isKotodama = T3Config.isKotodamaProject(target);
       T3Config.ModelSelection model = config.resolveModel(target);
       String provider = model != null ? model.provider : null;
       String modelName = model != null ? model.model : null;
 
       String resolvedThreadId;
       boolean createdNew;
-      if ("new".equals(normalizedRoute) || !isKotodama) {
+      if ("new".equals(normalizedRoute)) {
         resolvedThreadId =
             client.launchThread(target.id, title, cleanMessage, provider, modelName);
         createdNew = true;
-        if (isKotodama) {
-          config.setPinnedThread(resolvedThreadId, title);
-        }
+        config.setPinnedThread(resolvedThreadId, title);
       } else {
         String candidate =
             explicitThreadId != null && !explicitThreadId.trim().isEmpty()

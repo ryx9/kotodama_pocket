@@ -86,6 +86,32 @@ final class T3Client {
     }
   }
 
+  static final class ThreadMessage {
+    final String role;
+    final String text;
+    final String timestamp;
+
+    ThreadMessage(String role, String text, String timestamp) {
+      this.role = role == null ? "" : role.trim();
+      this.text = text == null ? "" : text.trim();
+      this.timestamp = timestamp == null ? "" : timestamp.trim();
+    }
+  }
+
+  static final class ThreadSnapshot {
+    final String threadId;
+    final String title;
+    final String status;
+    final List<ThreadMessage> messages;
+
+    ThreadSnapshot(String threadId, String title, String status, List<ThreadMessage> messages) {
+      this.threadId = threadId == null ? "" : threadId;
+      this.title = title == null ? "" : title;
+      this.status = status == null ? "" : status;
+      this.messages = messages == null ? Collections.emptyList() : messages;
+    }
+  }
+
   static final class PairingInput {
     final String baseUrl;
     final String bootstrapToken;
@@ -559,7 +585,7 @@ final class T3Client {
     JSONObject args = new JSONObject();
     if (projectId != null && !projectId.isEmpty()) putJson(args, "projectId", projectId);
     putJson(args, "includeSubagents", false);
-    putJson(args, "limit", 30);
+    putJson(args, "limit", 50);
     JSONObject result = callTool("t3_thread_list", args);
     JSONArray arr = result.optJSONArray("threads");
     List<ThreadInfo> out = new ArrayList<>();
@@ -586,12 +612,58 @@ final class T3Client {
     try {
       JSONObject args = new JSONObject();
       putJson(args, "threadId", threadId.trim());
+      putJson(args, "limit", 1);
       callTool("t3_thread_read", args);
       return true;
     } catch (T3Exception e) {
       if (e.retryable) throw e;
       return false;
     }
+  }
+
+  ThreadSnapshot readThreadSnapshot(String threadId, int limit) throws T3Exception {
+    if (threadId == null || threadId.trim().isEmpty()) {
+      throw new T3Exception("No chat selected.", 0, false);
+    }
+    JSONObject args = new JSONObject();
+    putJson(args, "threadId", threadId.trim());
+    putJson(args, "view", "messages");
+    putJson(args, "limit", Math.max(1, Math.min(20, limit)));
+    putJson(args, "maxCharsPerItem", 500);
+    JSONObject res = callTool("t3_thread_read", args);
+    String title = res.optString("title", "");
+    String status = res.optString("status", "");
+    JSONArray arr = res.optJSONArray("items");
+    if (arr == null) arr = res.optJSONArray("messages");
+    if (arr == null) arr = res.optJSONArray("timeline");
+    List<ThreadMessage> msgs = new ArrayList<>();
+    if (arr != null) {
+      for (int i = 0; i < arr.length(); i++) {
+        JSONObject item = arr.optJSONObject(i);
+        if (item == null) continue;
+        String role =
+            firstNonEmpty(
+                item.optString("role", ""),
+                item.optString("author", ""),
+                item.optString("kind", ""),
+                item.optString("type", ""));
+        String text =
+            firstNonEmpty(
+                item.optString("text", ""),
+                item.optString("message", ""),
+                extractFirstText(item),
+                item.optString("summary", ""));
+        if (text.isEmpty() && item.has("content") && !(item.opt("content") instanceof JSONArray)) {
+          text = item.optString("content", "");
+        }
+        String ts =
+            firstNonEmpty(item.optString("createdAt", ""), item.optString("timestamp", ""));
+        if (!text.trim().isEmpty()) {
+          msgs.add(new ThreadMessage(role, text, ts));
+        }
+      }
+    }
+    return new ThreadSnapshot(threadId.trim(), title, status, msgs);
   }
 
   String launchThread(

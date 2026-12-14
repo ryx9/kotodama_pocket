@@ -356,14 +356,26 @@ public class T3ClientAndOutboxTest {
     assertEquals("antigravity", launchArgs.getJSONObject("modelSelection").getString("instanceId"));
     assertEquals("gemini-4-neon", launchArgs.getJSONObject("modelSelection").getString("model"));
 
-    // 3. External project NEVER uses active chat even with route="active"
+    // 3. Switching to another project clears previous pinned chat so active starts fresh until a chat is selected
     config.selectProject(external);
-    T3Outbox.SendOutcome extOutcome =
+    assertEquals("", config.pinnedThreadId());
+    T3Outbox.SendOutcome extFreshOutcome =
         outbox.deliver(client, config, "Run external tests", "active", null, null, null, true);
-    assertTrue(extOutcome.delivered);
-    assertTrue(extOutcome.createdNew);
+    assertTrue(extFreshOutcome.delivered);
+    assertTrue(extFreshOutcome.createdNew);
     assertEquals(
         "t3_thread_launch",
+        transport.recordedCalls.get(transport.recordedCalls.size() - 1).getString("name"));
+
+    // 3b. Explicitly selecting a chat in an external project continues that chat
+    config.setPinnedThread("th-pinned", "External chat");
+    T3Outbox.SendOutcome extActiveOutcome =
+        outbox.deliver(client, config, "Follow up in external chat", "active", null, null, null, true);
+    assertTrue(extActiveOutcome.delivered);
+    assertFalse(extActiveOutcome.createdNew);
+    assertEquals("th-pinned", extActiveOutcome.threadId);
+    assertEquals(
+        "t3_thread_send",
         transport.recordedCalls.get(transport.recordedCalls.size() - 1).getString("name"));
 
     // 4. Offline error saves message to outbox, then retryAll delivers and removes it
@@ -379,6 +391,37 @@ public class T3ClientAndOutboxTest {
     assertEquals(1, retry.sent);
     assertEquals(0, retry.failed);
     assertEquals(0, outbox.count());
+  }
+
+  @Test
+  public void readThreadSnapshotParsesMessages() throws Exception {
+    MockTransport transport = new MockTransport();
+    transport.toolResponses.put(
+        "t3_thread_read",
+        new JSONObject()
+            .put("threadId", "th-1")
+            .put("title", "VN: Auth fix")
+            .put("status", "idle")
+            .put(
+                "items",
+                new JSONArray()
+                    .put(
+                        new JSONObject()
+                            .put("role", "user")
+                            .put("text", "Check auth token handling")
+                            .put("createdAt", "2026-12-14T10:00:00Z"))
+                    .put(
+                        new JSONObject()
+                            .put("role", "assistant")
+                            .put("text", "Fixed PKCE exchange.")
+                            .put("createdAt", "2026-12-14T10:01:00Z"))));
+    T3Client client = new T3Client("http://127.0.0.1:3773", "t3mcp_tok", transport);
+    T3Client.ThreadSnapshot snap = client.readThreadSnapshot("th-1", 6);
+    assertEquals("VN: Auth fix", snap.title);
+    assertEquals("idle", snap.status);
+    assertEquals(2, snap.messages.size());
+    assertEquals("user", snap.messages.get(0).role);
+    assertEquals("Fixed PKCE exchange.", snap.messages.get(1).text);
   }
 
   @Test

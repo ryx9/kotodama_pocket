@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- User may connect to a local or Tailscale T3 Code server over LAN HTTP,
+         while Groq API traffic remains strictly HTTPS-only. -->
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">api.groq.com</domain>
+        <domain includeSubdomains="true">console.groq.com</domain>
+    </domain-config>
+</network-security-config>

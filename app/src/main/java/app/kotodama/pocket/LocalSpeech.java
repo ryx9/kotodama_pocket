@@ -86,9 +86,11 @@ final class LocalSpeech {
     private SpeechRecognizer recognizer;
     private volatile boolean canceled;
     private volatile boolean completed;
+    volatile float level;
     private String lastPartial = "";
 
     void start(Context context, Listener listener) {
+      level = 0f;
       main.post(
           () -> {
             if (canceled) return;
@@ -107,7 +109,9 @@ final class LocalSpeech {
                     public void onBeginningOfSpeech() {}
 
                     @Override
-                    public void onRmsChanged(float rmsdB) {}
+                    public void onRmsChanged(float rmsdB) {
+                      level = WaveformView.normalizeRmsDb(rmsdB);
+                    }
 
                     @Override
                     public void onBufferReceived(byte[] buffer) {}

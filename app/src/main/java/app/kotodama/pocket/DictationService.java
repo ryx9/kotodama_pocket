@@ -49,6 +49,13 @@ public final class DictationService extends Service {
   boolean pickerTimerDisarmed;
   private Runnable pickerTickRunnable;
 
+  float audioLevel() {
+    if (state != State.RECORDING) return 0f;
+    if (capture != null) return capture.level;
+    if (liveSpeech != null) return liveSpeech.level;
+    return 0f;
+  }
+
   static void start(VoiceKeyboard keyboard, Object editor) {
     origin = editor;
     starting = true;

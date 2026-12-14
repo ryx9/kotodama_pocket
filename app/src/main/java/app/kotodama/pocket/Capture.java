@@ -12,12 +12,14 @@ final class Capture {
   private static final int RATE = 16000;
 
   private volatile boolean stopped;
+  volatile float level;
 
   void stop() {
     stopped = true;
   }
 
   void start(java.io.File directory, Listener listener) {
+    level = 0f;
     new Thread(
             () -> {
               AudioRecord mic = null;
@@ -49,6 +51,7 @@ final class Capture {
                     frameBytes[i * 2 + 1] = (byte) (frame[i] >>> 8);
                     peak = Math.max(peak, Math.abs((int) frame[i]));
                   }
+                  level = WaveformView.normalizePcm(frame, n);
                   result.append(frameBytes, 0, n * 2);
                 }
                 if (peak < 120 || result.length() < RATE / 2)

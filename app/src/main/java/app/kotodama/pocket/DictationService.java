@@ -19,7 +19,8 @@ public final class DictationService extends Service {
     STOPPING,
     PROCESSING,
     RETRY,
-    REVIEW
+    REVIEW,
+    PICK_CHAT
   }
 
   static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
@@ -39,6 +40,14 @@ public final class DictationService extends Service {
   boolean selectionMoved;
   long recordingStart;
   String status;
+
+  T3Client.Project pickerProject;
+  java.util.List<T3Client.ThreadInfo> pickerThreads = java.util.Collections.emptyList();
+  String pickerPinnedId = "";
+  String pickerPinnedTitle = "";
+  int pickerSecondsRemaining;
+  boolean pickerTimerDisarmed;
+  private Runnable pickerTickRunnable;
 
   static void start(VoiceKeyboard keyboard, Object editor) {
     origin = editor;
@@ -126,6 +135,7 @@ public final class DictationService extends Service {
 
   void releaseSessionResources() {
     session++;
+    stopPickerTimer();
     if (request != null) request.cancel(true);
     request = null;
     if (capture != null) capture.stop();
@@ -136,6 +146,10 @@ public final class DictationService extends Service {
     capture = null;
     liveSpeech = null;
     pending = null;
+    pickerProject = null;
+    pickerThreads = java.util.Collections.emptyList();
+    pickerPinnedId = "";
+    pickerPinnedTitle = "";
   }
 
   @Override
@@ -160,7 +174,7 @@ public final class DictationService extends Service {
         transcribe(clip);
         break;
       case REVIEW:
-        insert();
+        deliverTranscript();
         break;
       default:
         break;
@@ -206,7 +220,7 @@ public final class DictationService extends Service {
           java.io.File persisted = null;
           if (error == null && bytes != null) {
             try {
-              AudioStore.Metadata meta = buildMetadata(Output.load(this));
+              AudioStore.Metadata meta = buildMetadata(this, Output.load(this));
               persisted = AudioStore.fromContext(this).createPendingWav(bytes, meta);
             } catch (Exception ignored) {
             }
@@ -229,9 +243,21 @@ public final class DictationService extends Service {
         });
   }
 
-  private static AudioStore.Metadata buildMetadata(Output output) {
+  private static AudioStore.Metadata buildMetadata(Context context, Output output) {
     AudioStore.Metadata meta = new AudioStore.Metadata();
-    meta.delivery = output == Output.COPY ? "copy" : "insert";
+    T3Route t3Route = T3Route.load(context);
+    Credentials creds = new Credentials(context);
+    if (creds.t3Configured() && t3Route != T3Route.OFF) {
+      T3Config config = new T3Config(context);
+      meta.delivery = "t3";
+      meta.route = t3Route == T3Route.ACTIVE ? "active" : "new";
+      String selectedProject = config.selectedProjectId();
+      if (!selectedProject.isEmpty()) meta.project = selectedProject;
+      String pinned = config.pinnedThreadId();
+      if (!pinned.isEmpty() && t3Route == T3Route.ACTIVE) meta.threadId = pinned;
+    } else {
+      meta.delivery = output == Output.COPY ? "copy" : "insert";
+    }
     return meta;
   }
 
@@ -250,7 +276,7 @@ public final class DictationService extends Service {
               try {
                 if (ticket != session) return;
                 if (wav == null && audio != null) {
-                  wav = store.createPendingWav(audio, buildMetadata(Output.load(this)));
+                  wav = store.createPendingWav(audio, buildMetadata(this, Output.load(this)));
                   activeWav = wav;
                 }
                 Recording target = audio != null ? audio : Recording.fromWav(getCacheDir(), wav);
@@ -301,9 +327,26 @@ public final class DictationService extends Service {
 
   static Dictation.Result retrySavedWav(Context context, java.io.File wavFile) throws Exception {
     AudioStore store = AudioStore.fromContext(context);
+    AudioStore.Metadata meta = store.readMetadata(wavFile);
     TranscriptionMode mode = TranscriptionMode.load(context);
     try (Recording rec = Recording.fromWav(context.getCacheDir(), wavFile)) {
       Dictation.Result result = processWithContext(context, rec, mode, () -> true, null);
+      if (result != null && !result.text.isEmpty() && "t3".equals(meta.delivery)) {
+        Credentials creds = new Credentials(context);
+        if (creds.t3Configured()) {
+          T3Client client = new T3Client(creds.readT3Url(), creds.readT3Token());
+          T3Outbox.fromContext(context)
+              .deliver(
+                  client,
+                  new T3Config(context),
+                  result.text,
+                  meta.route,
+                  null,
+                  meta.project,
+                  meta.threadId,
+                  true);
+        }
+      }
       store.archive(wavFile, AudioStore.keepAudio(context));
       return result;
     } catch (InterruptedException e) {
@@ -374,7 +417,7 @@ public final class DictationService extends Service {
     if (canInsert() && (result.rawOnly || (selectionMoved && destination != Output.COPY)))
       update(State.REVIEW, result.rawOnly ? "Cleanup unavailable. Use the raw transcript?"
           : "Cursor moved. Use transcript here?");
-    else insert();
+    else deliverTranscript();
   }
 
   private boolean canInsert() {
@@ -386,9 +429,38 @@ public final class DictationService extends Service {
     return !canInsert() || alreadyInserted ? "Copy text" : destination.action;
   }
 
-  private void insert() {
+  private void deliverTranscript() {
+    Credentials creds = new Credentials(this);
+    T3Route t3Route = T3Route.load(this);
+    boolean t3Focused =
+        VoiceKeyboard.current != null
+            && VoiceKeyboard.current.isT3FocusedEditor()
+            && canInsert();
+    if (!creds.t3Configured() || t3Route == T3Route.OFF || t3Focused) {
+      boolean copied = performLocalDelivery(false);
+      if (!copied && destination == Output.COPY && !alreadyInserted) return;
+      if (t3Focused && alreadyInserted) {
+        reset("Inserted into T3");
+      } else {
+        reset(copied ? "Copied to clipboard." : "Ready to dictate");
+      }
+      return;
+    }
+
+    // Also keep local field/clipboard behavior available when routing to T3.
+    performLocalDelivery(true);
+    if (t3Route == T3Route.ACTIVE) {
+      sendToT3InBackground("active", null, null);
+    } else if (t3Route == T3Route.NEW_CHAT) {
+      sendToT3InBackground("new", null, null);
+    } else {
+      openChatPicker();
+    }
+  }
+
+  private boolean performLocalDelivery(boolean forceClipboardCopy) {
     boolean writable = canInsert();
-    boolean copy = destination != Output.INSERT || !writable;
+    boolean copy = forceClipboardCopy || destination != Output.INSERT || !writable;
     if (destination != Output.COPY && !alreadyInserted && writable) {
       InputConnection connection = VoiceKeyboard.current.getCurrentInputConnection();
       try {
@@ -403,11 +475,215 @@ public final class DictationService extends Service {
         getSystemService(android.content.ClipboardManager.class)
             .setPrimaryClip(ClipData.newPlainText("Dictation", pending));
       } catch (RuntimeException unavailable) {
-        destination = Output.COPY;
-        update(State.REVIEW, "Clipboard unavailable. Try again or cancel.");
-        return;
+        if (!forceClipboardCopy) {
+          destination = Output.COPY;
+          update(State.REVIEW, "Clipboard unavailable. Try again or cancel.");
+        }
+        return false;
       }
     }
-    reset(copy ? "Copied to clipboard." : "Ready to dictate");
+    return copy;
+  }
+
+  private void openChatPicker() {
+    int ticket = session;
+    update(State.PROCESSING, "Loading T3 chats…");
+    request =
+        WORKER.submit(
+            () -> {
+              try {
+                Credentials creds = new Credentials(this);
+                T3Client client = new T3Client(creds.readT3Url(), creds.readT3Token());
+                T3Config config = new T3Config(this);
+                java.util.List<T3Client.Project> projects = client.listProjects();
+                T3Client.Project target = config.targetProject(projects);
+                if (target == null) {
+                  throw new T3Client.T3Exception("No T3 projects found.", 0, false);
+                }
+                if (!T3Config.isKotodamaProject(target)) {
+                  // External projects always start a new chat without prompting.
+                  T3Outbox.SendOutcome outcome =
+                      T3Outbox.fromContext(this)
+                          .deliver(client, config, pending, "new", null, target.id, null, true);
+                  ui.post(
+                      () -> {
+                        if (session == ticket) reset(formatOutcomeNotice(outcome));
+                      });
+                  return;
+                }
+
+                java.util.List<T3Client.ThreadInfo> threads = client.listThreads(target.id);
+                String pinnedId = config.pinnedThreadId();
+                String pinnedTitle = config.pinnedThreadTitle();
+                if (!pinnedId.isEmpty()) {
+                  boolean found = false;
+                  for (T3Client.ThreadInfo info : threads) {
+                    if (pinnedId.equals(info.id)) {
+                      pinnedTitle = info.title;
+                      found = true;
+                      break;
+                    }
+                  }
+                  if (!found && !client.threadExists(pinnedId)) {
+                    config.clearPinnedThread();
+                    pinnedId = "";
+                    pinnedTitle = "";
+                  }
+                }
+                final String finalPinnedId = pinnedId;
+                final String finalPinnedTitle = pinnedTitle;
+                final int timeoutSeconds = config.pickerTimeoutSeconds();
+                ui.post(
+                    () -> {
+                      if (session != ticket) return;
+                      pickerProject = target;
+                      pickerThreads = threads;
+                      pickerPinnedId = finalPinnedId;
+                      pickerPinnedTitle = finalPinnedTitle;
+                      startPickerTimer(timeoutSeconds);
+                    });
+              } catch (Exception e) {
+                // T3 unreachable while opening picker: save immediately to outbox without losing dictation.
+                String messageText = pending;
+                Credentials creds = new Credentials(this);
+                T3Config config = new T3Config(this);
+                java.io.File saved =
+                    T3Outbox.fromContext(this)
+                        .saveOutbox(
+                            messageText,
+                            e.getMessage(),
+                            config.selectedProjectId(),
+                            config.selectedProjectTitle(),
+                            "new",
+                            null,
+                            TitleFormatter.makeDictationTitle(messageText));
+                ui.post(
+                    () -> {
+                      if (session == ticket) {
+                        reset(
+                            saved != null
+                                ? "T3 offline; saved to outbox & clipboard."
+                                : "Copied to clipboard (T3 unavailable).");
+                      }
+                    });
+              }
+            });
+  }
+
+  private void startPickerTimer(int seconds) {
+    stopPickerTimer();
+    pickerTimerDisarmed = seconds <= 0;
+    pickerSecondsRemaining = seconds;
+    if (pickerTimerDisarmed) {
+      update(State.PICK_CHAT, "Send to Kotodama T3 chat");
+      return;
+    }
+    update(State.PICK_CHAT, pickerCountdownLabel(pickerSecondsRemaining));
+    pickerTickRunnable =
+        new Runnable() {
+          @Override
+          public void run() {
+            if (state != State.PICK_CHAT || pickerTimerDisarmed) return;
+            pickerSecondsRemaining--;
+            if (pickerSecondsRemaining <= 0) {
+              selectPickerChoice("new", null);
+              return;
+            }
+            update(State.PICK_CHAT, pickerCountdownLabel(pickerSecondsRemaining));
+            ui.postDelayed(this, 1000);
+          }
+        };
+    ui.postDelayed(pickerTickRunnable, 1000);
+  }
+
+  private void stopPickerTimer() {
+    if (pickerTickRunnable != null) {
+      ui.removeCallbacks(pickerTickRunnable);
+      pickerTickRunnable = null;
+    }
+  }
+
+  private static String pickerCountdownLabel(int seconds) {
+    return "Send to T3 · New chat in " + seconds + "s";
+  }
+
+  void disarmPickerTimer() {
+    if (state != State.PICK_CHAT || pickerTimerDisarmed) return;
+    pickerTimerDisarmed = true;
+    stopPickerTimer();
+    update(State.PICK_CHAT, "Choose Kotodama T3 chat");
+  }
+
+  void selectPickerChoice(String route, String threadId) {
+    if (state != State.PICK_CHAT) return;
+    stopPickerTimer();
+    if ("skip".equals(route)) {
+      reset(alreadyInserted ? "Inserted locally (skipped T3)." : "Copied to clipboard.");
+      return;
+    }
+    String projectId = pickerProject != null ? pickerProject.id : null;
+    sendToT3InBackground(route, projectId, threadId);
+  }
+
+  private void sendToT3InBackground(String route, String projectId, String threadId) {
+    int ticket = session;
+    String messageText = pending;
+    update(State.PROCESSING, "Sending to T3…");
+    request =
+        WORKER.submit(
+            () -> {
+              T3Outbox.SendOutcome outcome;
+              try {
+                Credentials creds = new Credentials(this);
+                T3Client client = new T3Client(creds.readT3Url(), creds.readT3Token());
+                outcome =
+                    T3Outbox.fromContext(this)
+                        .deliver(
+                            client,
+                            new T3Config(this),
+                            messageText,
+                            route,
+                            null,
+                            projectId,
+                            threadId,
+                            true);
+              } catch (Exception e) {
+                T3Config config = new T3Config(this);
+                java.io.File saved =
+                    T3Outbox.fromContext(this)
+                        .saveOutbox(
+                            messageText,
+                            e.getMessage(),
+                            projectId != null ? projectId : config.selectedProjectId(),
+                            config.selectedProjectTitle(),
+                            route,
+                            threadId,
+                            TitleFormatter.makeDictationTitle(messageText));
+                outcome =
+                    new T3Outbox.SendOutcome(
+                        false, null, null, false, saved, e.getMessage());
+              }
+              final T3Outbox.SendOutcome finalOutcome = outcome;
+              ui.post(
+                  () -> {
+                    if (session == ticket) reset(formatOutcomeNotice(finalOutcome));
+                  });
+            });
+  }
+
+  private static String formatOutcomeNotice(T3Outbox.SendOutcome outcome) {
+    if (outcome == null) return "Ready to dictate";
+    if (outcome.delivered) {
+      String proj =
+          outcome.projectTitle != null && !outcome.projectTitle.isEmpty()
+              ? outcome.projectTitle
+              : "T3";
+      return outcome.createdNew
+          ? "Sent to " + proj + " (new chat)"
+          : "Sent to " + proj + " (active chat)";
+    }
+    return outcome.outboxFile != null
+        ? "T3 unavailable; saved to outbox & clipboard."
+        : "Copied to clipboard (T3 failed).";
   }
 }

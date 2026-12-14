@@ -19,10 +19,10 @@ import android.widget.*;
 
 public final class Setup extends Activity {
   private Credentials credentials;
-  private EditText key;
-  private TextView status;
-  private Button save, retryFailed, clearArchive;
-  private int generation;
+  private EditText key, t3Url, t3Token;
+  private TextView status, t3Status;
+  private Button save, retryFailed, clearArchive, t3Save, t3ProjectBtn, t3ChatBtn, t3OutboxBtn;
+  private int generation, t3Generation;
   private LinearLayout page;
 
   private int dp(int n) {
@@ -260,7 +260,62 @@ public final class Setup extends Activity {
     retryFailed = button("Retry failed dictations", this::retryFailedDictations);
     clearArchive = button("Clear archived audio", this::clearArchivedAudio);
     button("View failure log", this::viewFailureLog);
+
+    label("Connect T3 Code", 22);
+    label(
+        "Optional: pair with a remote T3 Code server (Tailscale or LAN) to send dictations as"
+            + " tasks (`VN:`).",
+        16);
+    t3Url = new EditText(this);
+    t3Url.setSingleLine();
+    t3Url.setHint("T3 server URL or t3 pair link");
+    t3Url.setText(credentials.readT3Url());
+    roundedField(t3Url);
+    LinearLayout.LayoutParams t3UrlParams = new LinearLayout.LayoutParams(-1, -2);
+    t3UrlParams.bottomMargin = dp(6);
+    page.addView(t3Url, t3UrlParams);
+    t3Token = new EditText(this);
+    t3Token.setSingleLine();
+    t3Token.setInputType(129);
+    t3Token.setSaveEnabled(false);
+    t3Token.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+    t3Token.setHint("Pairing or bearer token (optional if in URL)");
+    roundedField(t3Token);
+    page.addView(t3Token);
+    t3Status = label("", 15);
+    t3Status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+    t3Save = button("Test and connect T3", this::connectT3);
+    t3Save.setGravity(Gravity.CENTER);
+    t3Save.setTextColor(Appearance.dark(this) ? 0xff101713 : 0xffffffff);
+    t3Save.setBackground(
+        new RippleDrawable(
+            ColorStateList.valueOf(tinted(.5f)), surface(Appearance.accent(this), 25), null));
+    button("Disconnect T3", this::disconnectT3);
+    Button t3RouteBtn = button("T3 routing · " + T3Route.load(this).label, () -> {});
+    t3RouteBtn.setOnClickListener(
+        v -> {
+          T3Route[] routes = T3Route.values();
+          String[] labels = new String[routes.length];
+          for (int i = 0; i < routes.length; i++) labels[i] = routes[i].label;
+          showDialog(
+              new AlertDialog.Builder(this)
+                  .setTitle("T3 routing")
+                  .setSingleChoiceItems(
+                      labels,
+                      T3Route.load(this).ordinal(),
+                      (dialog, index) -> {
+                        routes[index].save(this);
+                        t3RouteBtn.setText("T3 routing · " + routes[index].label);
+                        dialog.dismiss();
+                      })
+                  .create());
+        });
+    t3ProjectBtn = button("T3 project", this::chooseT3Project);
+    t3ChatBtn = button("Kotodama pinned chat", this::chooseT3Chat);
+    button("T3 model & picker timer", this::configureT3Options);
+    t3OutboxBtn = button("Retry T3 outbox", this::retryT3Outbox);
     refreshAudioButtons();
+
     label("Set up dictation", 22);
     button(
         "Allow microphone",
@@ -308,6 +363,316 @@ public final class Setup extends Activity {
               ? "Clear archived audio (none)"
               : "Clear archived audio (" + archived + ")");
     }
+    refreshT3Ui();
+  }
+
+  private void refreshT3Ui() {
+    T3Config config = new T3Config(this);
+    if (t3Status != null) {
+      if (credentials.t3Configured()) {
+        t3Status.setText("Connected to " + credentials.readT3Url());
+      } else {
+        t3Status.setText("Not paired. Captures stay in your field or clipboard.");
+      }
+    }
+    if (t3ProjectBtn != null) {
+      t3ProjectBtn.setText("T3 project · " + config.targetSummary());
+    }
+    if (t3ChatBtn != null) {
+      String pinnedTitle = config.pinnedThreadTitle();
+      String pinnedId = config.pinnedThreadId();
+      String summary =
+          pinnedId.isEmpty()
+              ? "Auto / new chat"
+              : (!pinnedTitle.isEmpty()
+                  ? pinnedTitle
+                  : pinnedId.substring(0, Math.min(8, pinnedId.length())));
+      t3ChatBtn.setText("Kotodama pinned chat · " + summary);
+    }
+    if (t3OutboxBtn != null) {
+      int outboxCount = T3Outbox.fromContext(this).count();
+      t3OutboxBtn.setText(
+          outboxCount == 0 ? "Retry T3 outbox (empty)" : "Retry T3 outbox (" + outboxCount + ")");
+    }
+  }
+
+  private void connectT3() {
+    String urlText = t3Url.getText().toString().trim();
+    String tokenText = t3Token.getText().toString().trim();
+    T3Client.PairingInput parsed;
+    try {
+      parsed = T3Client.parsePairingInput(urlText, tokenText);
+    } catch (T3Client.T3Exception e) {
+      t3Status.setText(e.getMessage());
+      return;
+    }
+    int attempt = ++t3Generation;
+    t3Save.setEnabled(false);
+    t3Status.setText("Connecting to T3 Code…");
+    new Thread(
+            () -> {
+              try {
+                String bearer =
+                    !parsed.bootstrapToken.isEmpty()
+                        ? T3Client.exchangeBootstrapToken(
+                            parsed.baseUrl, parsed.bootstrapToken, null)
+                        : parsed.accessToken;
+                T3Client client = new T3Client(parsed.baseUrl, bearer);
+                client.testConnection();
+                runOnUiThread(
+                    () -> {
+                      if (attempt != t3Generation || isDestroyed()) return;
+                      try {
+                        credentials.saveT3(parsed.baseUrl, bearer);
+                        t3Url.setText(parsed.baseUrl);
+                        t3Token.setText("");
+                        refreshT3Ui();
+                        toast("T3 Code connected.");
+                      } catch (Exception e) {
+                        t3Status.setText(R.string.storage_failed);
+                      }
+                      t3Save.setEnabled(true);
+                    });
+              } catch (Exception e) {
+                runOnUiThread(
+                    () -> {
+                      if (attempt == t3Generation && !isDestroyed()) {
+                        t3Status.setText(
+                            e.getMessage() != null ? e.getMessage() : "Could not reach T3 server.");
+                        t3Save.setEnabled(true);
+                      }
+                    });
+              }
+            },
+            "T3 connection test")
+        .start();
+  }
+
+  private void disconnectT3() {
+    t3Generation++;
+    credentials.clearT3();
+    new T3Config(this).clearPinnedThread();
+    t3Url.setText("");
+    t3Token.setText("");
+    t3Save.setEnabled(true);
+    refreshT3Ui();
+    toast("T3 Code disconnected.");
+  }
+
+  private void chooseT3Project() {
+    if (!credentials.t3Configured()) {
+      toast("Connect your T3 Code server first.");
+      return;
+    }
+    toast("Loading T3 projects…");
+    DictationService.WORKER.submit(
+        () -> {
+          try {
+            T3Client client = new T3Client(credentials.readT3Url(), credentials.readT3Token());
+            java.util.List<T3Client.Project> projects = client.listProjects();
+            runOnUiThread(
+                () -> {
+                  if (isDestroyed()) return;
+                  T3Config config = new T3Config(this);
+                  String[] labels = new String[projects.size() + 1];
+                  labels[0] = "★ Use latest active project";
+                  int checked = 0;
+                  String selectedId = config.selectedProjectId();
+                  for (int i = 0; i < projects.size(); i++) {
+                    T3Client.Project p = projects.get(i);
+                    String tag = T3Config.isKotodamaProject(p) ? " (Kotodama)" : " (new chats only)";
+                    labels[i + 1] = p.title + tag;
+                    if (selectedId.equals(p.id)) checked = i + 1;
+                  }
+                  showDialog(
+                      new AlertDialog.Builder(this)
+                          .setTitle("T3 target project")
+                          .setSingleChoiceItems(
+                              labels,
+                              checked,
+                              (dialog, index) -> {
+                                if (index == 0) {
+                                  config.useLatestProject();
+                                  toast("Using latest T3 project.");
+                                } else {
+                                  T3Client.Project chosen = projects.get(index - 1);
+                                  config.selectProject(chosen);
+                                  if (!T3Config.isKotodamaProject(chosen)) {
+                                    toast(
+                                        "External T3 project: dictations will always start a new"
+                                            + " chat.");
+                                  }
+                                }
+                                refreshT3Ui();
+                                dialog.dismiss();
+                              })
+                          .setNegativeButton("Cancel", null)
+                          .create());
+                });
+          } catch (Exception e) {
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed()) {
+                    toast(e.getMessage() != null ? e.getMessage() : "Could not list T3 projects.");
+                  }
+                });
+          }
+        });
+  }
+
+  private void chooseT3Chat() {
+    if (!credentials.t3Configured()) {
+      toast("Connect your T3 Code server first.");
+      return;
+    }
+    toast("Loading Kotodama chats…");
+    DictationService.WORKER.submit(
+        () -> {
+          try {
+            T3Client client = new T3Client(credentials.readT3Url(), credentials.readT3Token());
+            T3Config config = new T3Config(this);
+            java.util.List<T3Client.Project> projects = client.listProjects();
+            T3Client.Project target = config.targetProject(projects);
+            if (target == null) throw new T3Client.T3Exception("No T3 projects found.", 0, false);
+            if (!T3Config.isKotodamaProject(target)) {
+              runOnUiThread(
+                  () -> {
+                    if (!isDestroyed()) {
+                      toast(
+                          "Selected project is external; existing chats can only be pinned in"
+                              + " Kotodama.");
+                    }
+                  });
+              return;
+            }
+            java.util.List<T3Client.ThreadInfo> threads = client.listThreads(target.id);
+            runOnUiThread(
+                () -> {
+                  if (isDestroyed()) return;
+                  String[] labels = new String[threads.size() + 1];
+                  labels[0] = "+ Unpin (start/pick fresh chat)";
+                  int checked = 0;
+                  String pinned = config.pinnedThreadId();
+                  for (int i = 0; i < threads.size(); i++) {
+                    T3Client.ThreadInfo t = threads.get(i);
+                    labels[i + 1] = t.title;
+                    if (pinned.equals(t.id)) checked = i + 1;
+                  }
+                  showDialog(
+                      new AlertDialog.Builder(this)
+                          .setTitle("Pin Kotodama T3 chat")
+                          .setSingleChoiceItems(
+                              labels,
+                              checked,
+                              (dialog, index) -> {
+                                if (index == 0) {
+                                  config.clearPinnedThread();
+                                } else {
+                                  T3Client.ThreadInfo chosen = threads.get(index - 1);
+                                  config.setPinnedThread(chosen.id, chosen.title);
+                                }
+                                refreshT3Ui();
+                                dialog.dismiss();
+                              })
+                          .setNegativeButton("Cancel", null)
+                          .create());
+                });
+          } catch (Exception e) {
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed()) {
+                    toast(e.getMessage() != null ? e.getMessage() : "Could not load T3 chats.");
+                  }
+                });
+          }
+        });
+  }
+
+  private void configureT3Options() {
+    T3Config config = new T3Config(this);
+    LinearLayout form = new LinearLayout(this);
+    form.setPadding(dp(18), 0, dp(18), 0);
+    form.setOrientation(LinearLayout.VERTICAL);
+    EditText providerField =
+        modelField(form, "Provider override (Kotodama default: antigravity)", config.overrideProvider());
+    EditText modelField =
+        modelField(form, "Model override (Kotodama default: gemini-4-neon)", config.overrideModel());
+    EditText timeoutField =
+        modelField(
+            form,
+            "Chat picker auto-new countdown (seconds, 0 = manual)",
+            String.valueOf(config.pickerTimeoutSeconds()));
+    timeoutField.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("T3 model & picker")
+            .setView(form)
+            .setPositiveButton("Save", null)
+            .setNeutralButton(
+                "Reset defaults",
+                (d, w) -> {
+                  config.setModelOverride("", "");
+                  config.setPickerTimeoutSeconds(T3Config.DEFAULT_PICKER_TIMEOUT_SECONDS);
+                })
+            .setNegativeButton("Cancel", null)
+            .create();
+    showDialog(dialog);
+    dialog
+        .getButton(-1)
+        .setOnClickListener(
+            v -> {
+              config.setModelOverride(
+                  providerField.getText().toString(), modelField.getText().toString());
+              String rawSec = timeoutField.getText().toString().trim();
+              try {
+                int sec = rawSec.isEmpty() ? T3Config.DEFAULT_PICKER_TIMEOUT_SECONDS : Integer.parseInt(rawSec);
+                config.setPickerTimeoutSeconds(Math.max(0, Math.min(60, sec)));
+              } catch (NumberFormatException ignored) {
+                toast("Enter a valid number of seconds.");
+                return;
+              }
+              dialog.dismiss();
+            });
+  }
+
+  private void retryT3Outbox() {
+    if (!credentials.t3Configured()) {
+      toast("Connect your T3 Code server first.");
+      return;
+    }
+    T3Outbox outbox = T3Outbox.fromContext(this);
+    if (outbox.count() == 0) {
+      toast("T3 outbox is empty.");
+      return;
+    }
+    t3OutboxBtn.setEnabled(false);
+    t3OutboxBtn.setText("Sending outbox…");
+    DictationService.WORKER.submit(
+        () -> {
+          T3Outbox.RetryResult result;
+          try {
+            T3Client client = new T3Client(credentials.readT3Url(), credentials.readT3Token());
+            result = outbox.retryAll(client, new T3Config(this));
+          } catch (Exception e) {
+            result = new T3Outbox.RetryResult(0, outbox.count(), e.getMessage());
+          }
+          final T3Outbox.RetryResult res = result;
+          runOnUiThread(
+              () -> {
+                if (isDestroyed()) return;
+                t3OutboxBtn.setEnabled(true);
+                refreshT3Ui();
+                StringBuilder msg = new StringBuilder("Sent to T3: ").append(res.sent);
+                if (res.failed > 0) msg.append("\nStill pending: ").append(res.failed);
+                if (res.lastError != null) msg.append("\nLast error: ").append(res.lastError);
+                showDialog(
+                    new AlertDialog.Builder(this)
+                        .setTitle("T3 outbox")
+                        .setMessage(msg.toString())
+                        .setPositiveButton("OK", null)
+                        .create());
+              });
+        });
   }
 
   private void clearArchivedAudio() {

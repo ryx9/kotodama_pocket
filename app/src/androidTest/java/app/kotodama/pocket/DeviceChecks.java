@@ -94,6 +94,14 @@ public final class DeviceChecks extends Instrumentation {
       verify(wav.length == 32044 && wav[0] == 'R' && wav[8] == 'W' && wav[36] == 'd', "WAV header");
       verify(Groq.status(429).getMessage().contains("limit"), "Rate limit");
       verify(Groq.status(401).getMessage().contains("key"), "Unauthorized");
+      verify(
+          TitleFormatter.makeDictationTitle("Hey, can you check why CI failed")
+              .startsWith("VN: "),
+          "VN task title");
+      verify(VoiceKeyboard.isT3Package("com.t3tools.t3code"), "T3 package match");
+      verify(!VoiceKeyboard.isT3Package("com.google.android.apps.messaging"), "Non-T3 package");
+      verify(T3Config.isKotodamaProject("kotodama", "/dev/kotodama"), "Kotodama project match");
+      verify(!T3Config.isKotodamaProject("other", "/dev/other"), "External project match");
       if (args != null && args.containsKey("background")) background();
       if (args != null && args.containsKey("socket")) live(args.getString("socket"));
       report.putString("result", "PASS");

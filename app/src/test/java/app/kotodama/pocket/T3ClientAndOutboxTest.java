@@ -248,4 +248,17 @@ public class T3ClientAndOutboxTest {
     assertEquals(0, retry.failed);
     assertEquals(0, outbox.count());
   }
+
+  @Test
+  public void t3PackageDetectionAndRouteCycling() {
+    assertTrue(VoiceKeyboard.isT3Package("com.t3tools.t3code"));
+    assertTrue(VoiceKeyboard.isT3Package("app.t3code.mobile"));
+    assertFalse(VoiceKeyboard.isT3Package("com.whatsapp"));
+    assertFalse(VoiceKeyboard.isT3Package(null));
+
+    assertEquals(T3Route.ACTIVE, T3Route.PROMPT.next());
+    assertEquals(T3Route.NEW_CHAT, T3Route.ACTIVE.next());
+    assertEquals(T3Route.OFF, T3Route.NEW_CHAT.next());
+    assertEquals(T3Route.PROMPT, T3Route.OFF.next());
+  }
 }

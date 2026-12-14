@@ -17,8 +17,12 @@ public final class VoiceKeyboard extends InputMethodService {
   private int drawnAccent;
   private TextView message;
   private Chronometer timer;
-  private Button action, cancel;
+  private Button action, cancel, t3Chip;
+  private ScrollView pickerScroll;
+  private LinearLayout pickerList;
   private Object editor;
+  private String currentPackage;
+  private int drawnPickerTicket = -1;
 
   @Override
   public void onCreate() {
@@ -42,7 +46,7 @@ public final class VoiceKeyboard extends InputMethodService {
     message.setTextSize(20);
     message.setTypeface(
         android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    message.setPadding(dp(6), dp(2), dp(6), dp(10));
+    message.setPadding(dp(6), dp(2), dp(6), dp(8));
     message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
     LinearLayout header = new LinearLayout(themed);
     header.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -53,6 +57,31 @@ public final class VoiceKeyboard extends InputMethodService {
     timer.setPadding(dp(8), 0, dp(8), dp(6));
     header.addView(timer);
     panel.addView(header);
+
+    t3Chip = pillButton(themed, "");
+    t3Chip.setOnClickListener(
+        v -> {
+          T3Route next = T3Route.load(this).next();
+          next.save(this);
+          draw();
+        });
+    LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(-1, -2);
+    chipParams.bottomMargin = dp(6);
+    panel.addView(t3Chip, chipParams);
+
+    pickerScroll = new ScrollView(themed);
+    pickerScroll.setOnTouchListener(
+        (v, ev) -> {
+          if (DictationService.active != null) DictationService.active.disarmPickerTimer();
+          return false;
+        });
+    pickerList = new LinearLayout(themed);
+    pickerList.setOrientation(LinearLayout.VERTICAL);
+    pickerScroll.addView(pickerList);
+    LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, dp(196));
+    scrollParams.bottomMargin = dp(6);
+    panel.addView(pickerScroll, scrollParams);
+
     action = button(panel, "Record", this::act);
     LinearLayout row = new LinearLayout(themed);
     panel.addView(row);
@@ -63,8 +92,38 @@ public final class VoiceKeyboard extends InputMethodService {
         row,
         "Setup",
         () -> startActivity(new Intent(this, Setup.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+    drawnPickerTicket = -1;
     draw();
     return panel;
+  }
+
+  private Button pillButton(android.content.Context themed, String text) {
+    Button b = new Button(themed);
+    b.setText(text);
+    b.setAllCaps(false);
+    int accent = Appearance.accent(this);
+    int fill =
+        android.graphics.Color.argb(
+            24,
+            android.graphics.Color.red(accent),
+            android.graphics.Color.green(accent),
+            android.graphics.Color.blue(accent));
+    android.graphics.drawable.GradientDrawable shape =
+        new android.graphics.drawable.GradientDrawable();
+    shape.setColor(fill);
+    shape.setCornerRadius(dp(12));
+    b.setBackground(
+        new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x44888888), shape, null));
+    b.setTextColor(Appearance.ink(this));
+    b.setTypeface(
+        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    b.setTextSize(13);
+    b.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
+    b.setPadding(dp(12), dp(6), dp(12), dp(6));
+    b.setMinHeight(dp(36));
+    b.setStateListAnimator(null);
+    return b;
   }
 
   private Button button(LinearLayout parent, String text, Runnable run) {
@@ -126,10 +185,24 @@ public final class VoiceKeyboard extends InputMethodService {
                 || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
   }
 
+  static boolean isT3Package(String packageName) {
+    if (packageName == null) return false;
+    String pkg = packageName.trim().toLowerCase(java.util.Locale.US);
+    return pkg.contains("t3tools")
+        || pkg.contains("t3code")
+        || pkg.contains("t3.code")
+        || pkg.contains("t3_code");
+  }
+
+  boolean isT3FocusedEditor() {
+    return isT3Package(currentPackage);
+  }
+
   @Override
   public void onStartInput(EditorInfo field, boolean restarting) {
     super.onStartInput(field, restarting);
     protectedField = field == null || sensitive(field.inputType);
+    currentPackage = field != null ? field.packageName : null;
     editor = new Object();
     draw();
   }
@@ -137,6 +210,7 @@ public final class VoiceKeyboard extends InputMethodService {
   @Override
   public void onStartInputView(EditorInfo field, boolean restarting) {
     super.onStartInputView(field, restarting);
+    currentPackage = field != null ? field.packageName : currentPackage;
     if (message != null
         && (drawnDark != Appearance.dark(this) || drawnAccent != Appearance.accent(this)))
       setInputView(onCreateInputView());
@@ -153,6 +227,7 @@ public final class VoiceKeyboard extends InputMethodService {
   @Override
   public void onFinishInput() {
     editor = null;
+    currentPackage = null;
     super.onFinishInput();
   }
 
@@ -182,6 +257,7 @@ public final class VoiceKeyboard extends InputMethodService {
     String notice = service == null ? DictationService.notice : service.status;
     message.setText(protectedField && state == State.READY ? "Dictation unavailable in this field" : notice);
     boolean recording = state == State.RECORDING;
+    boolean picking = state == State.PICK_CHAT;
     int red = drawnDark ? 0xffffa9a4 : 0xffa72630;
     message.setTextColor(recording ? red : Appearance.ink(this));
     timer.setTextColor(red);
@@ -190,6 +266,34 @@ public final class VoiceKeyboard extends InputMethodService {
       timer.setBase(service.recordingStart);
       timer.start();
     } else timer.stop();
+
+    boolean t3Connected = new Credentials(this).t3Configured();
+    if (t3Chip != null) {
+      t3Chip.setVisibility(t3Connected && state == State.READY ? View.VISIBLE : View.GONE);
+      if (t3Connected && state == State.READY) {
+        T3Route route = T3Route.load(this);
+        String target = new T3Config(this).targetSummary();
+        t3Chip.setText(
+            isT3FocusedEditor()
+                ? "T3 focused · Direct insert"
+                : "T3: " + route.shortLabel + " · " + target);
+      }
+    }
+
+    if (pickerScroll != null) {
+      pickerScroll.setVisibility(picking ? View.VISIBLE : View.GONE);
+      if (picking && service != null) {
+        int ticket = System.identityHashCode(service.pickerThreads);
+        if (drawnPickerTicket != ticket) {
+          drawnPickerTicket = ticket;
+          rebuildPicker(service);
+        }
+      } else {
+        drawnPickerTicket = -1;
+      }
+    }
+
+    action.setVisibility(picking ? View.GONE : View.VISIBLE);
     action.setKeepScreenOn(recording);
     action.setBackgroundTintList(
         android.content.res.ColorStateList.valueOf(recording ? red : Appearance.accent(this)));
@@ -211,6 +315,39 @@ public final class VoiceKeyboard extends InputMethodService {
     cancel.setEnabled(state != State.READY);
     cancel.setAlpha(cancel.isEnabled() ? 1f : 0.45f);
     action.setAlpha(action.isEnabled() ? 1f : 0.60f);
+  }
+
+  private void rebuildPicker(DictationService service) {
+    pickerList.removeAllViews();
+    android.content.Context themed = pickerList.getContext();
+    addPickerOption(themed, "+ New Kotodama chat (default)", () -> service.selectPickerChoice("new", null));
+    String pinnedId = service.pickerPinnedId;
+    if (pinnedId != null && !pinnedId.isEmpty()) {
+      String label =
+          "★ " + (service.pickerPinnedTitle.isEmpty() ? "Pinned chat" : service.pickerPinnedTitle);
+      addPickerOption(themed, label, () -> service.selectPickerChoice("active", pinnedId));
+    }
+    int shown = 0;
+    for (T3Client.ThreadInfo thread : service.pickerThreads) {
+      if (thread.id.equals(pinnedId)) continue;
+      if (shown >= 10) break;
+      addPickerOption(themed, "• " + thread.title, () -> service.selectPickerChoice("active", thread.id));
+      shown++;
+    }
+    addPickerOption(
+        themed, "✗ Clipboard / field only (skip T3)", () -> service.selectPickerChoice("skip", null));
+  }
+
+  private void addPickerOption(android.content.Context themed, String label, Runnable onTap) {
+    Button option = pillButton(themed, label);
+    option.setOnClickListener(
+        v -> {
+          if (DictationService.active != null) DictationService.active.disarmPickerTimer();
+          onTap.run();
+        });
+    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+    params.bottomMargin = dp(5);
+    pickerList.addView(option, params);
   }
 
   private void act() {

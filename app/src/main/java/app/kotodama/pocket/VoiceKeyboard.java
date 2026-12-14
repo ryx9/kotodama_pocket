@@ -42,7 +42,7 @@ public final class VoiceKeyboard extends InputMethodService {
   private ProgressBar pickerProgress;
 
   private HorizontalScrollView quickStrip;
-  private Button modeChip, t3Chip, issueChip;
+  private Button modeChip, outputChip, t3Chip, issueChip;
 
   private LinearLayout pickerContainer;
   private ScrollView pickerScroll;
@@ -70,7 +70,32 @@ public final class VoiceKeyboard extends InputMethodService {
 
     LinearLayout panel = new LinearLayout(themed);
     panel.setOrientation(LinearLayout.VERTICAL);
-    panel.setPadding(dp(14), dp(12), dp(14), dp(14));
+    panel.setPadding(dp(14), dp(12), dp(14), dp(26));
+    panel.setOnApplyWindowInsetsListener(
+        (v, insets) -> {
+          int bottomInset = insets.getSystemWindowInsetBottom();
+          if (android.os.Build.VERSION.SDK_INT >= 30) {
+            bottomInset =
+                Math.max(
+                    bottomInset,
+                    insets.getInsets(
+                            android.view.WindowInsets.Type.navigationBars()
+                                | android.view.WindowInsets.Type.displayCutout())
+                        .bottom);
+          }
+          v.setPadding(dp(14), dp(12), dp(14), Math.max(dp(26), bottomInset + dp(12)));
+          return insets;
+        });
+    panel.addOnAttachStateChangeListener(
+        new View.OnAttachStateChangeListener() {
+          @Override
+          public void onViewAttachedToWindow(View v) {
+            v.requestApplyInsets();
+          }
+
+          @Override
+          public void onViewDetachedFromWindow(View v) {}
+        });
     // DeviceChecks verifies ((ColorDrawable) action.getParent().getBackground()).getColor() == paper.
     panel.setBackgroundColor(Appearance.paper(this));
 
@@ -135,7 +160,7 @@ public final class VoiceKeyboard extends InputMethodService {
     cardParams.bottomMargin = dp(8);
     panel.addView(statusCard, cardParams);
 
-    // Quick-control pill bar (Mode cycler, T3 route cycler, pending recovery chip)
+    // Quick-control pill bar (Engine cycler, Output cycler, T3 route cycler, pending badge)
     quickStrip = new HorizontalScrollView(themed);
     quickStrip.setHorizontalScrollBarEnabled(false);
     quickStrip.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -153,7 +178,19 @@ public final class VoiceKeyboard extends InputMethodService {
         });
     quickRow.addView(modeChip);
 
-    t3Chip = compactChip(themed, "");
+    outputChip = compactChip(themed, "", 0);
+    outputChip.setOnClickListener(
+        v -> {
+          haptic(v);
+          Output next = Output.load(this).next();
+          next.save(this);
+          draw();
+        });
+    LinearLayout.LayoutParams outChipParams = new LinearLayout.LayoutParams(-2, -2);
+    outChipParams.setMarginStart(dp(6));
+    quickRow.addView(outputChip, outChipParams);
+
+    t3Chip = compactChip(themed, "", R.drawable.ic_t3);
     t3Chip.setOnClickListener(
         v -> {
           haptic(v);
@@ -266,20 +303,20 @@ public final class VoiceKeyboard extends InputMethodService {
             ColorStateList.valueOf(Appearance.accentSoft(this)), shape, null));
     b.setTextColor(Appearance.ink(this));
     b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-    b.setTextSize(13);
+    b.setTextSize(12.5f);
     b.setPadding(dp(8), dp(4), dp(8), dp(4));
     b.setMinWidth(0);
     b.setMinimumWidth(0);
-    b.setMinHeight(dp(46));
+    b.setMinHeight(dp(44));
     b.setStateListAnimator(null);
     if (iconRes != 0) {
       Drawable icon = getDrawable(iconRes);
       if (icon != null) {
         icon = icon.mutate();
-        icon.setBounds(0, 0, dp(16), dp(16));
+        icon.setBounds(0, 0, dp(14), dp(14));
         icon.setTint(Appearance.inkMuted(this));
         b.setCompoundDrawablesRelative(icon, null, null, null);
-        b.setCompoundDrawablePadding(dp(5));
+        b.setCompoundDrawablePadding(dp(4));
       }
     }
     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -289,13 +326,17 @@ public final class VoiceKeyboard extends InputMethodService {
   }
 
   private Button compactChip(Context themed, String text) {
+    return compactChip(themed, text, R.drawable.soundmark);
+  }
+
+  private Button compactChip(Context themed, String text, int iconRes) {
     return styledChip(
         themed,
         text,
         Appearance.surface(this),
         Appearance.border(this),
         Appearance.ink(this),
-        R.drawable.soundmark);
+        iconRes);
   }
 
   private Button warningChip(Context themed, String text) {
@@ -582,6 +623,7 @@ public final class VoiceKeyboard extends InputMethodService {
       if (ready) {
         TranscriptionMode mode = TranscriptionMode.load(this);
         modeChip.setText("Engine: " + mode.shortLabel);
+        outputChip.setText("Output: " + Output.load(this).shortLabel);
         if (t3Connected) {
           t3Chip.setVisibility(View.VISIBLE);
           T3Route route = T3Route.load(this);
